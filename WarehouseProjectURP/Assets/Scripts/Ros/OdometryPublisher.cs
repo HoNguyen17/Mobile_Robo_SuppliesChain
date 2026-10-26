@@ -40,21 +40,42 @@ public class OdometryPublisher : MonoBehaviour
     private float startYawDeg;
     private uint seq;
 
+    private bool isRegistered = false;
+
+    private void EnsureInitialized()
+    {
+        if (drive == null) drive = GetComponent<DiffDriveController>();
+        if (drive != null && drive.BaseBody != null && body == null)
+        {
+            body = drive.BaseBody.GetComponent<ArticulationBody>();
+            startPosition = drive.BaseBody.position;
+            startYawDeg = RosConversions.UnityYawDegrees(drive.BaseBody.forward);
+        }
+        if (timer == null) timer = new PublishTimer(rateHz);
+        if (ros == null) ros = ROSConnection.GetOrCreateInstance();
+        if (!isRegistered)
+        {
+            try { ros.RegisterPublisher<OdometryMsg>(odomTopic); } catch {}
+            if (publishTf) { try { ros.RegisterPublisher<TFMessageMsg>(tfTopic); } catch {} }
+            isRegistered = true;
+        }
+    }
+
     void Start()
     {
-        drive = GetComponent<DiffDriveController>();
-        body = drive.BaseBody.GetComponent<ArticulationBody>();
-        startPosition = drive.BaseBody.position;
-        startYawDeg = RosConversions.UnityYawDegrees(drive.BaseBody.forward);
-        timer = new PublishTimer(rateHz);
+        EnsureInitialized();
+    }
 
-        ros = ROSConnection.GetOrCreateInstance();
-        ros.RegisterPublisher<OdometryMsg>(odomTopic);
-        if (publishTf) ros.RegisterPublisher<TFMessageMsg>(tfTopic);
+    void OnEnable()
+    {
+        EnsureInitialized();
     }
 
     void Update()
     {
+        EnsureInitialized();
+        if (timer == null || drive == null || drive.BaseBody == null || ros == null) return;
+
         double now = Time.timeAsDouble;
         if (!timer.Tick(now)) return;
 
@@ -74,8 +95,36 @@ public class OdometryPublisher : MonoBehaviour
         HeaderMsg header = new HeaderMsg(seq++, RosConversions.ToRosTime(now), odomFrame);
         QuaternionMsg orientation = RosConversions.YawToQuaternion(pose.Yaw);
 
-        ros.Publish(odomTopic, BuildOdometry(header, pose, orientation, linear, angular));
-        if (publishTf) ros.Publish(tfTopic, BuildTf(header, pose, orientation));
+        try
+        {
+            ros.Publish(odomTopic, BuildOdometry(header, pose, orientation, linear, angular));
+        }
+        catch
+        {
+            try
+            {
+                ros.RegisterPublisher<OdometryMsg>(odomTopic);
+                ros.Publish(odomTopic, BuildOdometry(header, pose, orientation, linear, angular));
+            }
+            catch {}
+        }
+
+        if (publishTf)
+        {
+            try
+            {
+                ros.Publish(tfTopic, BuildTf(header, pose, orientation));
+            }
+            catch
+            {
+                try
+                {
+                    ros.RegisterPublisher<TFMessageMsg>(tfTopic);
+                    ros.Publish(tfTopic, BuildTf(header, pose, orientation));
+                }
+                catch {}
+            }
+        }
     }
 
     private OdometryMsg BuildOdometry(HeaderMsg header, Pose2D pose, QuaternionMsg orientation, double linear, double angular)

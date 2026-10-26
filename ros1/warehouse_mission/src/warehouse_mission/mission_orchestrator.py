@@ -115,6 +115,25 @@ class MissionOrchestrator:
                 self.final_fail_reason = ""
                 self._report_and_reset(sim_time_s)
 
+    def dispatch_task(
+        self, task: Task, current_x: float, current_y: float, sim_time_s: float
+    ) -> bool:
+        """Start a specific task directly (e.g. from Dashboard task dispatcher)."""
+        if self.state != STATE_IDLE:
+            logger.warning("Cannot dispatch: state is %s", self.state)
+            return False
+
+        self.current_task = task
+        self.motion_profile.apply_profile(task.category)
+        self.metrics_collector.start_run(task, current_x, current_y, sim_time_s)
+        self.metrics_collector.mark_leg(LEG_SHELF)
+
+        self.send_goal_fn(task.shelf_pose)
+        self.leg_start_time = sim_time_s
+        self.state = STATE_TO_SHELF
+        logger.info("Dispatched dynamic task %d: heading to shelf %s", task.task_id, task.shelf_pose)
+        return True
+
     def dispatch_next_task(
         self, current_x: float, current_y: float, sim_time_s: float, scenario_id: str = "S-00"
     ) -> bool:

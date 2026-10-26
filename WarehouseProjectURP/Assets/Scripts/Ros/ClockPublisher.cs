@@ -19,18 +19,50 @@ public class ClockPublisher : MonoBehaviour
 
     private ROSConnection ros;
     private double lastSent = double.NegativeInfinity;
+    private bool isRegistered = false;
+
+    private void EnsureInitialized()
+    {
+        if (ros == null) ros = ROSConnection.GetOrCreateInstance();
+        if (!isRegistered)
+        {
+            try 
+            { 
+                ros.RegisterPublisher<ClockMsg>(topic); 
+                isRegistered = true; 
+            } 
+            catch {}
+        }
+    }
 
     void Start()
     {
-        ros = ROSConnection.GetOrCreateInstance();
-        ros.RegisterPublisher<ClockMsg>(topic);
+        EnsureInitialized();
+    }
+
+    void OnEnable()
+    {
+        EnsureInitialized();
     }
 
     void Update()
     {
+        if (ros == null) EnsureInitialized();
         double now = Time.timeAsDouble;
         if (now <= lastSent) return; // never send the same or an older time twice
         lastSent = now;
-        ros.Publish(topic, new ClockMsg(RosConversions.ToRosTime(now)));
+        try
+        {
+            ros.Publish(topic, new ClockMsg(RosConversions.ToRosTime(now)));
+        }
+        catch
+        {
+            try
+            {
+                ros.RegisterPublisher<ClockMsg>(topic);
+                ros.Publish(topic, new ClockMsg(RosConversions.ToRosTime(now)));
+            }
+            catch {}
+        }
     }
 }

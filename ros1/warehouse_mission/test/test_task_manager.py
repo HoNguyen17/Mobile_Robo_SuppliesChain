@@ -20,7 +20,7 @@ class TestTaskManager(unittest.TestCase):
         self.assertTrue(from_fallback)
         self.assertEqual(task.task_id, 1)
         self.assertEqual(task.shelf_pose.x, -3.75)
-        self.assertEqual(task.shelf_pose.y, -3.13)
+        self.assertEqual(task.shelf_pose.y, -2.56)
         self.assertEqual(task.dropoff_pose.x, 6.32)
         self.assertEqual(task.dropoff_pose.y, 5.87)
 

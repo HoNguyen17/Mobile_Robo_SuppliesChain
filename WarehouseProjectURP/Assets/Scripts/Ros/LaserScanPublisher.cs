@@ -37,24 +37,41 @@ public class LaserScanPublisher : MonoBehaviour
     private Transform scanLink;
     private uint seq;
 
+    private bool isRegistered = false;
+
+    private void EnsureInitialized()
+    {
+        if (scanLink == null) scanLink = FindDeep(transform, scanLinkName);
+        if (scanner == null && scanLink != null) scanner = new LaserScanner(beams, rangeMin, rangeMax, transform, hitLayers);
+        if (timer == null) timer = new PublishTimer(rateHz);
+        if (ros == null) ros = ROSConnection.GetOrCreateInstance();
+        if (!isRegistered)
+        {
+            try { ros.RegisterPublisher<LaserScanMsg>(topic); } catch {}
+            isRegistered = true;
+        }
+    }
+
     void Start()
     {
-        scanLink = FindDeep(transform, scanLinkName);
+        EnsureInitialized();
         if (scanLink == null)
         {
             Debug.LogError("LaserScanPublisher: no child named '" + scanLinkName + "' under '" + name + "'.", this);
             enabled = false;
-            return;
         }
+    }
 
-        scanner = new LaserScanner(beams, rangeMin, rangeMax, transform, hitLayers);
-        timer = new PublishTimer(rateHz);
-        ros = ROSConnection.GetOrCreateInstance();
-        ros.RegisterPublisher<LaserScanMsg>(topic);
+    void OnEnable()
+    {
+        EnsureInitialized();
     }
 
     void Update()
     {
+        EnsureInitialized();
+        if (timer == null || scanLink == null || scanner == null || ros == null) return;
+
         double now = Time.timeAsDouble;
         if (!timer.Tick(now)) return;
 
@@ -73,7 +90,19 @@ public class LaserScanPublisher : MonoBehaviour
             scanner.RangeMaxM,
             ranges,
             new float[0]);                    // no intensities
-        ros.Publish(topic, msg);
+        try
+        {
+            ros.Publish(topic, msg);
+        }
+        catch
+        {
+            try
+            {
+                ros.RegisterPublisher<LaserScanMsg>(topic);
+                ros.Publish(topic, msg);
+            }
+            catch {}
+        }
     }
 
     private static Transform FindDeep(Transform root, string childName)

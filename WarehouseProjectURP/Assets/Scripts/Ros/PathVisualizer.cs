@@ -113,9 +113,10 @@ public class PathVisualizer : MonoBehaviour
 
     private void OnPathReceived(PathMsg msg)
     {
+        if (lineRenderer == null) lineRenderer = GetComponent<LineRenderer>();
         if (msg == null || msg.poses == null || msg.poses.Length == 0)
         {
-            lineRenderer.positionCount = 0;
+            if (lineRenderer != null) lineRenderer.positionCount = 0;
             return;
         }
 
@@ -137,8 +138,11 @@ public class PathVisualizer : MonoBehaviour
             positions[i] = new Vector3(ux, uy, uz);
         }
 
-        lineRenderer.positionCount = count;
-        lineRenderer.SetPositions(positions);
+        if (lineRenderer != null)
+        {
+            lineRenderer.positionCount = count;
+            lineRenderer.SetPositions(positions);
+        }
 
         if (goalMarker != null && count > 0)
         {

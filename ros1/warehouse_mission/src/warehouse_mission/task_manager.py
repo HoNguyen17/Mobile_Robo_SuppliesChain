@@ -63,12 +63,12 @@ class TaskManager:
             return None
 
     def _get_default_task(self, scenario_id: str = "S-00") -> Task:
-        """Bundled default task per architecture.md §11 (target shelf to HomePoint)."""
+        """Bundled default task per architecture.md §11 (target shelf R03 dock waypoint to HomePoint)."""
         return Task(
             task_id=1,
-            item_id=1,
+            item_id=3,
             category=CATEGORY_STANDARD,
-            shelf_pose=Pose2D(x=-3.75, y=-3.13, theta=0.0),
+            shelf_pose=Pose2D(x=-3.75, y=-2.08, theta=-1.57),
             dropoff_pose=Pose2D(x=6.32, y=5.87, theta=0.0),
             scenario_id=scenario_id,
         )

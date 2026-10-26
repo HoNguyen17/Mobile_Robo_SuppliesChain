@@ -13,7 +13,7 @@ from nav_msgs.msg import Path
 from sensor_msgs.msg import LaserScan
 from rosgraph_msgs.msg import Clock
 
-from warehouse_mission.models import Pose2D
+from warehouse_mission.models import Pose2D, Task
 from warehouse_mission.task_manager import TaskManager
 from warehouse_mission.motion_profile import MotionProfileManager
 from warehouse_mission.metrics_collector import MetricsCollector
@@ -128,11 +128,39 @@ class MissionNode:
             rospy.logwarn("Failed to parse /nav/event: %s", e)
 
     def on_mission_start(self, msg: String):
-        scen = msg.data.strip() or self.scenario_id
+        data_str = msg.data.strip()
+        scen = self.scenario_id
+        target_task = None
+        try:
+            if data_str.startswith("{"):
+                payload = json.loads(data_str)
+                scen = payload.get("scenario", scen)
+                item_id = int(payload.get("item_id", 3))
+                dock_x = float(payload.get("dock_x", -3.75))
+                dock_y = float(payload.get("dock_y", -2.08))
+                theta = float(payload.get("theta", -1.57))
+                target_task = Task(
+                    task_id=item_id,
+                    item_id=item_id,
+                    category=payload.get("category", "Standard"),
+                    shelf_pose=Pose2D(x=dock_x, y=dock_y, theta=theta),
+                    dropoff_pose=Pose2D(x=6.32, y=5.87, theta=0.0),
+                    scenario_id=scen,
+                )
+            elif data_str:
+                scen = data_str
+        except Exception as e:
+            rospy.logwarn("Failed to parse mission start payload: %s", e)
+
         if self.has_pose:
-            self.orchestrator.dispatch_next_task(
-                self.current_pose[0], self.current_pose[1], self.sim_time_s, scen
-            )
+            if target_task is not None:
+                self.orchestrator.dispatch_task(
+                    target_task, self.current_pose[0], self.current_pose[1], self.sim_time_s
+                )
+            else:
+                self.orchestrator.dispatch_next_task(
+                    self.current_pose[0], self.current_pose[1], self.sim_time_s, scen
+                )
 
     def send_goal(self, pose: Pose2D):
         goal = PoseStamped()

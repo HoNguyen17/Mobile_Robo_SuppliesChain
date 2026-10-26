@@ -65,20 +65,41 @@ public class WarehouseMapPublisher : MonoBehaviour
     /// <summary>The finished grid, data[j * Spec.Width + i]: 0 free, 100 blocked. Null until <see cref="IsBuilt"/>.</summary>
     public sbyte[] Data { get; private set; }
 
+    private bool isRegistered = false;
+
+    private void EnsureInitialized()
+    {
+        if (drive == null) drive = GetComponent<DiffDriveController>();
+        if (timer == null) timer = new PublishTimer(publishHz);
+        if (ros == null) ros = ROSConnection.GetOrCreateInstance();
+        if (!isRegistered)
+        {
+            try 
+            { 
+                ros.RegisterPublisher<OccupancyGridMsg>(topic); 
+                isRegistered = true; 
+            } 
+            catch {}
+        }
+    }
+
     IEnumerator Start()
     {
-        drive = GetComponent<DiffDriveController>();
-        timer = new PublishTimer(publishHz);
-        ros = ROSConnection.GetOrCreateInstance();
-        ros.RegisterPublisher<OccupancyGridMsg>(topic);
-
+        EnsureInitialized();
         yield return new WaitForSeconds(startDelay);
         yield return BuildAsync();
     }
 
+    void OnEnable()
+    {
+        EnsureInitialized();
+    }
+
     void Update()
     {
-        if (!IsBuilt || !timer.Tick(Time.timeAsDouble)) return;
+        EnsureInitialized();
+        if (!IsBuilt || timer == null || ros == null) return;
+        if (!timer.Tick(Time.timeAsDouble)) return;
         Publish();
     }
 
@@ -194,6 +215,18 @@ public class WarehouseMapPublisher : MonoBehaviour
         msg.info.height = (uint)spec.Height;
         msg.info.origin = new PoseMsg(new PointMsg(spec.OriginX, spec.OriginY, 0.0), new QuaternionMsg(0.0, 0.0, 0.0, 1.0));
         msg.data = Data;
-        ros.Publish(topic, msg);
+        try
+        {
+            ros.Publish(topic, msg);
+        }
+        catch
+        {
+            try
+            {
+                ros.RegisterPublisher<OccupancyGridMsg>(topic);
+                ros.Publish(topic, msg);
+            }
+            catch {}
+        }
     }
 }

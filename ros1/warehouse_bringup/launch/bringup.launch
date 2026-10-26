@@ -38,10 +38,17 @@
     <param name="publish_frequency" type="double" value="50.0"/>
   </node>
 
-  <arg name="mission"  default="false" doc="Start the mission node of warehouse_mission"/>
+  <arg name="mission"   default="false" doc="Start the mission node of warehouse_mission"/>
+  <arg name="dashboard" default="true" doc="Start rosbridge_websocket for the Web Dashboard"/>
 
   <include if="$(arg nav)" file="$(find turtlebot_control)/launch/navigation.launch"/>
   <include if="$(arg mission)" file="$(find warehouse_mission)/launch/mission.launch"/>
+
+  <!-- Web Dashboard WebSocket Bridge (ws://localhost:9090) -->
+  <include if="$(arg dashboard)" file="$(find rosbridge_server)/launch/rosbridge_websocket.launch">
+    <arg name="port" value="9090"/>
+    <arg name="address" value="0.0.0.0"/>
+  </include>
 
   <node if="$(arg rviz)" pkg="rviz" type="rviz" name="rviz"
         args="-d $(find warehouse_bringup)/rviz/bringup.rviz"/>

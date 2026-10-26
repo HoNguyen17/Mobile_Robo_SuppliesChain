@@ -131,19 +131,24 @@ class AStarPlanner:
             ci = int(math.floor((px - ox) / res))
             cj = int(math.floor((py - oy) / res))
             if 0 <= ci < w and 0 <= cj < h:
+                # Deduplication: Ignore laser hits landing on existing static obstacles (/map)
+                # to prevent double-inflation of shelving racks and perimeter walls into aisles
+                if grid.data[cj * w + ci] != 0:
+                    continue
+
                 new_cells.append((ci, cj))
                 # Footprint dilation: add radial 1-cell padding around hits so solid boxes aren't thin 1-pixel lines
                 for di in (-1, 0, 1):
                     for dj in (-1, 0, 1):
                         ni, nj = ci + di, cj + dj
-                        if 0 <= ni < w and 0 <= nj < h:
+                        if 0 <= ni < w and 0 <= nj < h and grid.data[nj * w + ni] == 0:
                             new_cells.append((ni, nj))
                 # Extrude 0.10m deeper along beam vector into obstacle volume
                 p_depth_x = px + 0.10 * math.cos(total_angle)
                 p_depth_y = py + 0.10 * math.sin(total_angle)
                 di_depth = int(math.floor((p_depth_x - ox) / res))
                 dj_depth = int(math.floor((p_depth_y - oy) / res))
-                if 0 <= di_depth < w and 0 <= dj_depth < h:
+                if 0 <= di_depth < w and 0 <= dj_depth < h and grid.data[dj_depth * w + di_depth] == 0:
                     new_cells.append((di_depth, dj_depth))
 
         with self.obstacle_lock:
@@ -171,9 +176,9 @@ class AStarPlanner:
             curr_obstacle_points
             and self.current_path_corners
             and self.latest_goal is not None
-            and (now - self.last_auto_replan_time >= 1.0)
+            and (now - self.last_auto_replan_time >= 0.8)
         ):
-            if self.is_path_blocked(robot_x, robot_y, curr_obstacle_points, radius=0.38):
+            if self.is_path_blocked(robot_x, robot_y, curr_obstacle_points, radius=0.42):
                 rospy.loginfo(
                     "Dynamic obstacle detected blocking current planned path ahead! Triggering early replan..."
                 )
@@ -197,14 +202,30 @@ class AStarPlanner:
         rx: float,
         ry: float,
         obstacle_points: List[Tuple[float, float]],
-        radius: float = 0.38,
+        radius: float = 0.42,
     ) -> bool:
         """Check if any dynamic obstacle point is within `radius` of the planned path ahead of the robot."""
         corners = self.current_path_corners
         if not corners or len(corners) < 2:
             return False
 
+        # Find closest path segment to robot pose
+        best_seg = 0
+        min_seg_dist = math.inf
         for k in range(len(corners) - 1):
+            ax, ay = corners[k]
+            bx, by = corners[k + 1]
+            seg_dx, seg_dy = bx - ax, by - ay
+            seg_len2 = seg_dx * seg_dx + seg_dy * seg_dy
+            if seg_len2 > 1e-4:
+                t = max(0.0, min(1.0, ((rx - ax) * seg_dx + (ry - ay) * seg_dy) / seg_len2))
+                dist = math.hypot(rx - (ax + t * seg_dx), ry - (ay + t * seg_dy))
+                if dist < min_seg_dist:
+                    min_seg_dist = dist
+                    best_seg = k
+
+        # Only check segments from current robot segment onwards (ahead of robot)
+        for k in range(best_seg, len(corners) - 1):
             ax, ay = corners[k]
             bx, by = corners[k + 1]
             seg_dx = bx - ax
@@ -214,6 +235,7 @@ class AStarPlanner:
                 continue
 
             for ox, oy in obstacle_points:
+                # Only check obstacles within 3.5m sensing range
                 if math.hypot(ox - rx, oy - ry) > 3.5:
                     continue
                 t = max(0.0, min(1.0, ((ox - ax) * seg_dx + (oy - ay) * seg_dy) / (seg_len * seg_len)))
@@ -291,6 +313,7 @@ class AStarPlanner:
 
         self.publish_costmap(chosen_grid)
         self.publish_path(corners)
+        self.current_path_corners = corners
         length = sum(
             math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(corners, corners[1:])
         )

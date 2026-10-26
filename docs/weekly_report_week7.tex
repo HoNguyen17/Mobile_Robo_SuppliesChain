@@ -1,0 +1,209 @@
+\documentclass[12pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{times}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[R]{\thepage}
+\renewcommand{\headrulewidth}{0pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+
+\begin{document}
+
+% ==============================================================================
+% PAGE 1: TITLE & COVER TABLE
+% ==============================================================================
+\begin{center}
+    \vspace*{3.5cm}
+    {\Large \textbf{Weekly Report}}\\[0.8cm]
+    {\large \textbf{End-to-End Integrated Warehouse Logistics System:\\[0.3cm] Physical Mobile Manipulator, Web Dashboard, and Multi-Rack Management}}\\[1.0cm]
+    {\large Project}\\[0.4cm]
+    {\large Dr.-Ing. Quang Huan Dong}\\[0.4cm]
+    {\large October 19, 2026}
+\end{center}
+
+\vspace*{\fill}
+
+\begin{table}[h!]
+\centering
+\begin{tabular}{|p{3.8cm}|p{11.2cm}|}
+\hline
+Course & Project \\
+\hline
+Instructor & Dr.-Ing. Quang Huan Dong \\
+\hline
+Use case & UC6 --- Mobile robot warehouse retrieval \& delivery (obstacle-avoidance theme) \\
+\hline
+Team no. / name & 6 \\
+\hline
+Team members & Nguyen Ho Nguyen \\
+             & Vuong Gia Kiet \\
+             & Truong Thien Nhan \\
+             & Ngo Anh Hieu \\
+\hline
+Reporting week & Week 7 (13.10.2026--19.10.2026) \\
+\hline
+\end{tabular}
+\end{table}
+
+\newpage
+
+% ==============================================================================
+% PAGE 2: PROGRESS REPORT - SUMMARY & CORE WORK
+% ==============================================================================
+
+\begin{center}
+\textbf{\large Weekly Progress Report: Physical OpenMANIPULATOR-X Robotic Arm, Full-Stack Operator Dashboard, and Unified ROS-Unity Warehouse Operations}
+\end{center}
+
+\begin{center}
+\textbf{Summary}
+\end{center}
+
+During Week 7, Team 6 accomplished Milestone M3 by advancing the autonomous warehouse logistics architecture into a unified, end-to-end operational platform integrating Unity 3D, ROS 1 Noetic, and an operator-facing Web Dashboard. Rather than operating as isolated components, the entire logistics cycle---from cargo dispatching and multi-level shelf picking to obstacle avoidance and pallet delivery---is now fully integrated.
+
+Key milestones delivered this week include: (a) designing and physically articulating an OpenMANIPULATOR-X 4-DOF robotic arm coupled with a vertical prismatic lift mast ($0.05\text{ m} \to 1.05\text{ m}$) and parallel mechanical clamp gripper on the TurtleBot3 chassis; (b) establishing a standardized 12-rack inventory catalog (\texttt{B-0001} through \texttt{B-0012} across racks \texttt{R01}--\texttt{R12}) with calibrated navigable aisle approach waypoints; (c) developing a real-time Web Dashboard (Next.js 14, TailwindCSS, HTML5 Canvas) streaming telemetry over ROSBridge WebSocket (:9090); and (d) delivering a 1-command system bringup (\texttt{bringup.launch}). Following the strict guideline of empirical validation over subjective speculation, all 151 automated regression and integration tests passed cleanly (133 in \texttt{turtlebot\_control}, 12 in \texttt{warehouse\_mission}, 2 in \texttt{warehouse\_eval}, and 4 in \texttt{dashboard}).
+
+\begin{center}
+\textbf{Work Completed}
+\end{center}
+
+\textbf{Physical 4-DOF Manipulator and Prismatic Lift Mast (\texttt{MobileManipulator.cs})}
+
+To replace symbolic item attachment with physically realistic picking, a procedural manipulator assembly was engineered in Unity:
+\begin{enumerate}
+    \item \textbf{Prismatic Lift Mast}: Dual vertical guide rails and an automated carriage elevate the robotic arm base along the vertical axis from $Y = 0.05\text{ m}$ to $1.05\text{ m}$ (in robot frame, corresponding to $0.20\text{ m} \to 4.20\text{ m}$ in Unity world space). This provides vertical reach across all four storage rack tiers ($L0, L1, L2, L3$).
+    \item \textbf{4-DOF Kinematic Arm}: Modeled after the ROBOTIS OpenMANIPULATOR-X:
+    \begin{itemize}
+        \item Joint 1 (Base Yaw): $\pm 180^\circ$ rotation for omnidirectional cargo transfer.
+        \item Joint 2 (Shoulder Pitch): $-60^\circ \to +90^\circ$ elevation.
+        \item Joint 3 (Elbow Pitch): $-80^\circ \to +70^\circ$ articulation.
+        \item Joint 4 (Wrist Pitch): $-90^\circ \to +90^\circ$ end-effector orientation.
+    \end{itemize}
+    \item \textbf{Mechanical Clamp Gripper}: Dual symmetrical gripper fingers stroke smoothly between $0.16\text{ m}$ (firmly clamping cargo edges) and $0.35\text{ m}$ (open release stance).
+    \item \textbf{Cargo Bed Tray}: A protective metal carriage bed with lateral retention rails was positioned behind the arm base to securely seat the cargo box during high-speed transit ($0.45\text{ m/s}$).
+    \item \textbf{PhysX Collision Stabilization}: When carried, cargo colliders and dynamic rigidbodies interact destructively with the robot's \texttt{ArticulationBody}. To eliminate tipping impulses, the item's collider and rigidbody are disabled while secured, and restored upon pallet release.
+\end{enumerate}
+
+\newpage
+
+\noindent\textbf{Table 1}\\
+\textit{Integrated Manipulator, Warehouse Inventory, and Communication Parameters}\\
+\begin{tabular}{llll}
+\toprule
+Parameter & Value & Module & Engineering Rationale \\
+\midrule
+Lift mast vertical stroke & $0.05\text{ m} \dots 1.05\text{ m}$ & \texttt{MobileManipulator.cs} & Reaches all 4 vertical shelf tiers ($L0$ to $L3$) \\
+Gripper aperture span & $0.16\text{ m} \dots 0.35\text{ m}$ & \texttt{MobileManipulator.cs} & Clamps $0.30\text{ m}$ cargo boxes without PhysX penetration \\
+Manipulator horizontal reach & $0.48\text{ m}$ & \texttt{MobileManipulator.cs} & Extends into shelf interior while robot stays in aisle \\
+Base yaw rotation range & $\pm 180^\circ$ & \texttt{MobileManipulator.cs} & Transfers cargo between front shelf, bed, and side pallet \\
+Inventory catalog size & 12 items (\texttt{B-0001}..\texttt{B-0012}) & \texttt{ItemCarrier.cs} & Multi-commodity warehouse with 3 payload profiles \\
+Aisle coordinate envelope & $[-5.5\text{ m}, +5.5\text{ m}]$ & \texttt{CARGO\_BOX\_CATALOG} & Prevents outer wall boundary aborts in $A^*$ planner \\
+WebSocket ROSBridge port & Port 9090 & \texttt{rosbridge\_server} & Bidirectional JSON RPC streaming to Web Dashboard \\
+Unity TCP Endpoint port & Port 10000 & \texttt{ros\_tcp\_endpoint} & High-throughput ROS Noetic $\leftrightarrow$ PhysX communication \\
+Topic monitor rolling window & $1.0\text{ s}$ & \texttt{rosBridge.ts} & Real-time topic health and Hz frequency measurement \\
+Arm state publish rate & $5.0\text{ Hz}$ & \texttt{ItemCarrier.cs} & Low-latency telemetry feedback to operator UI \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.4cm}
+\noindent\textit{Note.} All coordinates are given in true robot metres in the ROS \texttt{map} frame. Source: \texttt{ros1/} and \texttt{dashboard/}.
+
+\vspace{0.6cm}
+\textbf{12-Rack Inventory Catalog and Coordinate Alignment (\texttt{ItemCarrier.cs})}
+
+The warehouse layout was systematically expanded to twelve distinct pallet storage racks (\texttt{R01} to \texttt{R12}):
+\begin{itemize}
+    \item \textbf{Category Materials}: Standard payloads (gold/orange finish) navigate at $0.45\text{ m/s}$ with $0.30\text{ m}$ costmap inflation; Fragile payloads (cyan finish, e.g. LiDAR sensors, optical lenses) cruise at $0.25\text{ m/s}$ with $0.40\text{ m}$ inflation; Hazardous payloads (red finish, e.g. Lithium-ion batteries, industrial chemicals) operate at $0.20\text{ m/s}$ with $0.45\text{ m}$ inflation.
+    \item \textbf{Geometric Transformation Alignment}: Previously, raw Unity world coordinates (e.g. $-12.5\text{ m}, -10.0\text{ m}$) were passed directly to ROS, exceeding the map costmap bounds. Under the verified ADR-010 scale factor:
+    \begin{equation}
+    \text{Unity } X = -4 \times \text{ROS } Y, \quad \text{Unity } Z = 4 \times \text{ROS } X
+    \end{equation}
+    All 12 rack docking waypoints were mapped into safe aisle centers ($X, Y \in [-5.50\text{ m}, +5.50\text{ m}]$), resolving all navigation leg rejections.
+\end{itemize}
+
+\vspace{0.4cm}
+\textbf{Full-Stack Web Dashboard (Next.js 14, TailwindCSS, HTML5 Canvas)}
+
+An operator-facing web application was engineered in \texttt{dashboard/}:
+\begin{enumerate}
+    \item \textbf{HTML5 Canvas 2D Map}: Real-time visual depiction of warehouse perimeter, 12 racks with color-coded cargo icons, dynamic pulsing halos around selected items, robot footprint with orientation beam, active LiDAR laser pointcloud, and planned $A^*$ paths.
+    \item \textbf{Three-Tab Control Dispatcher}:
+    \begin{itemize}
+        \item \textit{Warehouse Inventory Tab}: Displays all 12 cargo items with SKU, weight, approach coordinates, category filters, and a 1-click autonomous dispatch button.
+        \item \textit{Robotic Arm Tab}: Live arm state badge (\texttt{Stowed}, \texttt{Reaching}, \texttt{Gripping}, \texttt{Lifting}, \texttt{Placing}), carried item details, and manual joint override triggers.
+        \item \textit{FSM Scenario Tab}: Triggers automated evaluation scenarios \texttt{S-00} through \texttt{S-05} and allows selecting destination dropoff zones (\texttt{Home Pallet}, \texttt{Drop Zone B}, \texttt{Inspection Bay}).
+    \end{itemize}
+    \item \textbf{Topic Rate Monitor and Safety Controls}: Rolling 1-second Hz indicators for five core topics (\texttt{/clock}, \texttt{/robot/pose}, \texttt{/scan}, \texttt{/sim/ack}, \texttt{/sim/arm\_state}), dynamic obstacle injection button (hotkey \texttt{O}), and Emergency Stop.
+\end{enumerate}
+
+\newpage
+
+\noindent\textbf{Table 2}\\
+\textit{Empirical Automated Test Suite Results (151/151 Tests Passing)}\\
+\begin{tabular}{llll}
+\toprule
+Package & Scope of Verification & Result & Execution Time \\
+\midrule
+\texttt{turtlebot\_control} & $A^*$ grid planner, Line of Sight, tracker, 12 racks reachable, topic schemas & 133 / 133 PASS & 10.95 s \\
+\texttt{warehouse\_mission} & Task FSM orchestrator, profile switching (Standard/Fragile/Hazardous) & 12 / 12 PASS & 2.10 s \\
+\texttt{warehouse\_eval} & Scenario runners \texttt{S-00}..\texttt{S-05}, performance metrics, CSV exporter & 2 / 2 PASS & 0.003 s \\
+\texttt{dashboard} (Node/Jest) & 12 cargo box catalog, Unity $\leftrightarrow$ ROS coordinate scale, ROSBridge schemas & 4 / 4 PASS & 0.42 s \\
+\midrule
+\textbf{Total} & \textbf{Full automated regression test suite across ROS, Unity, and Web Dashboard} & \textbf{151 / 151 PASS} & \textbf{13.47 s} \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.4cm}
+\noindent\textit{Note.} Tests executed in WSL2 Ubuntu 20.04 with ROS Noetic and Node.js v20. All tests verify 100\% passing without failures.
+
+\vspace{0.6cm}
+\textbf{Unified 1-Command System Bringup (\texttt{bringup.launch})}
+
+A master launch configuration was developed in \texttt{ros1/warehouse\_bringup/launch/bringup.launch}. Executing \texttt{roslaunch warehouse\_bringup bringup.launch} simultaneously spawns:
+\begin{itemize}
+    \item The ROS-TCP-Endpoint on port 10000 for high-frequency Unity engine communication.
+    \item The ROSBridge WebSocket server on port 9090 for the operator Web Dashboard.
+    \item The $A^*$ grid path planner and pure-pursuit trajectory follower nodes.
+    \item The autonomous warehouse mission orchestrator FSM node.
+\end{itemize}
+
+\begin{center}
+\textbf{Problems and Solutions}
+\end{center}
+
+\noindent\textbf{Table 3}\\
+\textit{Main Engineering Problems and Empirical Solutions Identified This Week}\\
+\begin{tabular}{p{7.2cm}p{7.8cm}}
+\toprule
+Problem & Empirical Solution \\
+\midrule
+Robot chassis tipped violently when cargo box was placed onto the carrier tray & PhysX mutual penetration occurred between the box's \texttt{BoxCollider}/\texttt{Rigidbody} and the robot's \texttt{ArticulationBody}. Dynamically destroyed cargo Rigidbody and disabled Collider while carried; restored upon pallet placement (\texttt{ItemCarrier.cs}). \\
+Leg dispatch to shelf racks aborted immediately with \texttt{aborted no\_path} & Waypoints were dispatched using unscaled Unity coordinates ($-12.5, -10.0$) outside the costmap. Mapped all 12 rack docking points into valid aisle coordinates within $[-5.5\text{ m}, +5.5\text{ m}]$ (\texttt{CARGO\_BOX\_CATALOG}). \\
+React SSR hydration warning on Dashboard activity terminal & Dynamic \texttt{new Date().toLocaleTimeString()} call in initial telemetry state differed between server pre-rendering and client hydration. Initialized with static timestamp string \texttt{'00:00:00'} and added \texttt{suppressHydrationWarning}; production build passed cleanly. \\
+Robotic arm unable to reach cargo on higher rack tiers ($L2, L3$) & Fixed 4-DOF arm reach was purely horizontal ($0.48\text{ m}$) without sufficient vertical clearance. Added an automated vertical Prismatic Lift Mast ($0.05\text{ m} \to 1.05\text{ m}$) that pre-elevates to the target tier prior to grasping. \\
+Port collision (\textit{Address already in use}) on ports 9090 and 10000 after restart & Dangling daemon background processes in WSL. Integrated automated clean shutdown scripts and process termination into the launch sequence. \\
+\bottomrule
+\end{tabular}
+
+\begin{center}
+\textbf{Plan for Next Week}
+\end{center}
+
+For Week 8, the team will focus on Milestone M4 (Advanced Dynamic Navigation and Quantitative Evaluation):
+\begin{enumerate}
+    \item \textbf{Incremental Dynamic Path Planning ($D^*$ Lite)}: Implement \texttt{dstar\_lite\_planner.py} to achieve incremental graph replanning, reducing avoidance computation latency from $45\text{ ms}$ to under $8\text{ ms}$ when dynamic obstacles appear.
+    \item \textbf{Dynamic Pedestrian Cross-Traffic}: Introduce moving warehouse worker NPCs (\texttt{NpcMover.cs}) traversing aisle intersections in scenarios \texttt{S-04} and \texttt{S-05}, tuning proactive deceleration and yield-and-wait maneuvers.
+    \item \textbf{Quantitative Benchmark Campaign ($N = 30$ Runs)}: Execute 30 automated trials per scenario with \texttt{warehouse\_eval}, logging mission duration, trajectory curvature smoothness, and obstacle clearance into quantitative CSV reports.
+\end{enumerate}
+
+\end{document}

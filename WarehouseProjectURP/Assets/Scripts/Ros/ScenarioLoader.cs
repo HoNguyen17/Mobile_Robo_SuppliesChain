@@ -13,6 +13,7 @@ using UnityEngine;
 public class ScenarioLoader : MonoBehaviour
 {
     public string resetTopic = "/sim/reset_scenario";
+    public string obstacleToggleTopic = "/sim/spawn_obstacle";
     public string ackTopic = "/sim/ack";
 
     [Tooltip("Default start position in Unity coordinates. Converts from ROS (5.01, -0.05, 0).")]
@@ -30,6 +31,7 @@ public class ScenarioLoader : MonoBehaviour
         drive = GetComponent<DiffDriveController>();
         ros = ROSConnection.GetOrCreateInstance();
         ros.Subscribe<StringMsg>(resetTopic, OnResetScenario);
+        ros.Subscribe<EmptyMsg>(obstacleToggleTopic, (msg) => ToggleObstacleInFrontOfRobot());
 
         // Pre-place a non-static, draggable obstacle in the main warehouse aisle for easy mouse-dragging
         SpawnDraggableAisleObstacle();
@@ -61,6 +63,7 @@ public class ScenarioLoader : MonoBehaviour
         if (ros != null)
         {
             ros.Unsubscribe(resetTopic);
+            ros.Unsubscribe(obstacleToggleTopic);
         }
     }
 
@@ -132,7 +135,8 @@ public class ScenarioLoader : MonoBehaviour
         }
 
         Transform body = (drive != null && drive.BaseBody != null) ? drive.BaseBody : transform;
-        Vector3 spawnPos = body.position + body.forward * 2.5f;
+        // 7.0m in Unity world space = 1.75m in robot space (optimal LiDAR lookahead window)
+        Vector3 spawnPos = body.position + body.forward * 7.0f;
         spawnPos.y = 1.5f; // Grounded: extends from 0 to 3m height
 
         manualDynamicObstacle = CreateObstacleBox(spawnPos, new Vector3(1.3f, 3.0f, 1.3f), "Dynamic_Obstacle_Box");
@@ -275,11 +279,20 @@ public class ScenarioLoader : MonoBehaviour
         string json = $"{{\"cmd\":\"{cmd}\",\"ok\":{(ok ? "true" : "false")},\"error\":\"{error}\"}}";
         try
         {
+            if (ros == null) ros = ROSConnection.GetOrCreateInstance();
             ros.Publish(ackTopic, new StringMsg(json));
         }
-        catch (Exception ex)
+        catch
         {
-            Debug.LogWarning($"SendAck error: {ex.Message}");
+            try
+            {
+                ros.RegisterPublisher<StringMsg>(ackTopic);
+                ros.Publish(ackTopic, new StringMsg(json));
+            }
+            catch (Exception ex)
+            {
+                Debug.LogWarning($"SendAck error: {ex.Message}");
+            }
         }
     }
 }

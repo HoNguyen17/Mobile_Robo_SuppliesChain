@@ -46,6 +46,7 @@ public class CmdVelSubscriber : MonoBehaviour
             navigator.enabled = false;
             Debug.Log("CmdVelSubscriber: ROS is driving now; TurtleBotNavigator disabled.", this);
         }
-        drive.SetCommand((float)msg.linear.x, (float)msg.angular.z);
+        if (drive == null) drive = GetComponent<DiffDriveController>();
+        if (drive != null) drive.SetCommand((float)msg.linear.x, (float)msg.angular.z);
     }
 }

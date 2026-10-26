@@ -11,6 +11,10 @@ A simulated warehouse in **Unity** on Windows. One **TurtleBot3 Waffle Pi** is d
 
 | # | Document | Read it when you need to know… |
 |:-:|----------|--------------------------------|
+| ⭐ | [PROJECT_STATUS_ROADMAP.md](PROJECT_STATUS_ROADMAP.md) | **Master Guide**: System status, Pick/Drop lifecycle, File map, and Next Roadmap (Dashboard, Arm, Benchmarks) |
+| 📘 | [features/integrated_warehouse_operation_manual.md](features/integrated_warehouse_operation_manual.md) | **Operations Manual**: Complete 3-tier operation guide, 12-box inventory catalog, physical arm kinematics & hotkeys |
+| 📑 | [weekly_report_week7.docx](weekly_report_week7.docx) / [vi.docx](weekly_report_week7_vi.docx) / [.md](weekly_report_week7.md) / [.tex](weekly_report_week7.tex) | **Weekly Report Week 7**: Physical Manipulator, Web Dashboard, 12 Racks, and 151 Automated Tests (Word, MD, LaTeX) |
+| 📑 | [weekly_report_week6.tex](weekly_report_week6.tex) | **Weekly Report Week 6**: Dynamic Obstacle Avoidance, 2Hz Costmap, and Flank Clearance Guard |
 | 1 | [prd.md](prd.md) | What we build, what we don't, how we are graded |
 | 2 | [architecture.md](architecture.md) | How the pieces fit: diagrams, nodes, topics, interfaces |
 | 3 | [setup-windows-wsl.md](setup-windows-wsl.md) | How to install everything on your machine |

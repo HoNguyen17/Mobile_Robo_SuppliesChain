@@ -18,6 +18,7 @@ from typing import Optional
 import rospy
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Path
+from rosgraph_msgs.msg import Clock
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Empty, String
 
@@ -60,6 +61,7 @@ class PathFollower:
         )
         self.tracker = PathTracker(waypoint_tol, POSE_TIMEOUT, final_tol)
         self.clock = ClockWatch()
+        self.latest_sim_time: Optional[float] = None
         self.latest: Optional[PoseStamped] = None  # replaced as one object
         self.latest_scan: Optional[LaserScan] = None
         self.blocked_since: Optional[float] = None
@@ -70,6 +72,7 @@ class PathFollower:
         self.cmd_pub = rospy.Publisher("/cmd_vel", Twist, queue_size=1)
         self.result_pub = rospy.Publisher("/nav/leg_result", String, queue_size=10)
         self.replan_pub = rospy.Publisher("/nav/replan", Empty, queue_size=1)
+        rospy.Subscriber("/clock", Clock, self.on_clock)
         rospy.Subscriber("/robot/pose", PoseStamped, self.on_pose)
         rospy.Subscriber("/planned_path", Path, self.on_path)
         rospy.Subscriber("/scan", LaserScan, self.on_scan)
@@ -82,6 +85,9 @@ class PathFollower:
         )
 
     # ---------------- callbacks ----------------
+    def on_clock(self, msg: Clock) -> None:
+        self.latest_sim_time = msg.clock.to_sec()
+
     def on_pose(self, msg: PoseStamped) -> None:
         if msg.header.frame_id not in ("", "map"):
             rospy.logwarn_throttle(
@@ -117,7 +123,10 @@ class PathFollower:
 
     # ---------------- control loop ----------------
     def step(self) -> None:
-        now = rospy.Time.now()
+        if self.latest_sim_time is not None and self.latest_sim_time > 0:
+            now = rospy.Time.from_sec(self.latest_sim_time)
+        else:
+            now = rospy.Time.now()
         if self.clock.jumped_back(now.to_sec()):
             self.on_clock_restart()
         latest = self.latest
@@ -141,20 +150,20 @@ class PathFollower:
                 far_obstacle = None
                 if self.latest_scan is not None:
                     scan_age = (now - self.latest_scan.header.stamp).to_sec()
-                    if 0.0 <= scan_age <= 1.0:
+                    if -0.40 <= scan_age <= 1.5:
                         scan = self.latest_scan
-                        # Zone 2: Close emergency stop obstacle (0.18m to 0.55m)
+                        # Zone 2: Close emergency stop obstacle (0.15m to 0.65m)
                         close_obstacle = check_frontal_obstacle(
                             scan.ranges,
                             scan.angle_min,
                             scan.angle_increment,
                             scan.range_min,
                             scan.range_max,
-                            stop_dist=0.55,
-                            corridor_half_width=0.25,
-                            min_dist=0.18,
+                            stop_dist=0.65,
+                            corridor_half_width=0.35,
+                            min_dist=0.15,
                         )
-                        # Zone 1: Lookahead replan zone (0.55m to 2.80m)
+                        # Zone 1: Lookahead replan zone (0.65m to 3.20m)
                         if close_obstacle is None:
                             far_obstacle = check_frontal_obstacle(
                                 scan.ranges,
@@ -162,9 +171,9 @@ class PathFollower:
                                 scan.angle_increment,
                                 scan.range_min,
                                 scan.range_max,
-                                stop_dist=2.80,
-                                corridor_half_width=0.32,
-                                min_dist=0.55,
+                                stop_dist=3.20,
+                                corridor_half_width=0.42,
+                                min_dist=0.65,
                             )
 
                 if close_obstacle is not None:
@@ -184,16 +193,16 @@ class PathFollower:
                     if self.blocked_since is None:
                         self.blocked_since = now.to_sec()
                     v_lin = 0.0  # hold forward motion to avoid collision!
-                    # Do NOT zero v_ang: keep v_ang = cmd.angular so robot can pivot away!
                     rospy.logwarn_throttle(
                         1.0,
                         "Close frontal obstacle detected at %.2f m! Holding forward velocity...",
                         close_obstacle,
                     )
                     blocked_dur = now.to_sec() - self.blocked_since
-                    if blocked_dur >= 0.3 and (now.to_sec() - self.last_replan_time >= 1.0):
+                    if blocked_dur >= 0.2 and (now.to_sec() - self.last_replan_time >= 0.5):
                         rospy.logwarn(
-                            "Blocked at close range for %.1f s: requesting replan on /nav/replan...",
+                            "Blocked at close range (%.2f m) for %.1f s: requesting replan on /nav/replan...",
+                            close_obstacle,
                             blocked_dur,
                         )
                         self.replan_pub.publish(Empty())
@@ -203,7 +212,7 @@ class PathFollower:
                     self.blocked_since = None
                     # Do not trigger replan if we are approaching the final goal
                     if not (cmd.is_last and 0.0 <= cmd.remaining_dist <= 0.60):
-                        if now.to_sec() - self.last_replan_time >= 1.0:
+                        if now.to_sec() - self.last_replan_time >= 0.8:
                             rospy.loginfo(
                                 "Lookahead obstacle detected ahead at %.2f m! Requesting early replan...",
                                 far_obstacle,
@@ -265,6 +274,7 @@ class PathFollower:
         """Unity pressed Play again: the pose and the leg belong to the old run."""
         self.latest = None
         self.latest_scan = None
+        self.latest_sim_time = None
         self.blocked_since = None
         self.last_replan_time = 0.0
         rospy.logwarn("The simulation clock restarted: dropping the old pose and leg.")
@@ -291,13 +301,13 @@ def main() -> None:
     if not ready:
         return
     node = PathFollower()
-    rate = rospy.Rate(RATE_HZ)
+    dt = 1.0 / RATE_HZ
     while not rospy.is_shutdown():
         try:
             node.step()
-            rate.sleep()
+            time.sleep(dt)
         except rospy.exceptions.ROSTimeMovedBackwardsException:
-            rate = rospy.Rate(RATE_HZ)  # the next step() sees the jump and drops the leg
+            pass
         except rospy.ROSInterruptException:
             break
         except Exception as exc:

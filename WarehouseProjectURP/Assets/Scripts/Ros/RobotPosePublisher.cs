@@ -38,25 +38,43 @@ public class RobotPosePublisher : MonoBehaviour
 
     void Awake()
     {
+        if (GetComponent<MobileManipulator>() == null) gameObject.AddComponent<MobileManipulator>();
         if (GetComponent<ItemCarrier>() == null) gameObject.AddComponent<ItemCarrier>();
         if (GetComponent<ScenarioLoader>() == null) gameObject.AddComponent<ScenarioLoader>();
         if (GetComponent<PathVisualizer>() == null) gameObject.AddComponent<PathVisualizer>();
     }
 
+    private bool isRegistered = false;
+
+    private void EnsureInitialized()
+    {
+        if (drive == null) drive = GetComponent<DiffDriveController>();
+        if (timer == null) timer = new PublishTimer(rateHz);
+        if (ros == null) ros = ROSConnection.GetOrCreateInstance();
+        if (!isRegistered)
+        {
+            try { ros.RegisterPublisher<PoseStampedMsg>(poseTopic); } catch {}
+            if (publishTf) { try { ros.RegisterPublisher<TFMessageMsg>(tfTopic); } catch {} }
+            isRegistered = true;
+        }
+    }
+
     void Start()
     {
-        drive = GetComponent<DiffDriveController>();
-        timer = new PublishTimer(rateHz);
-
-        ros = ROSConnection.GetOrCreateInstance();
-        ros.RegisterPublisher<PoseStampedMsg>(poseTopic);
-        if (publishTf) ros.RegisterPublisher<TFMessageMsg>(tfTopic);
-
+        EnsureInitialized();
         if (logNavigatorPoints) LogNavigatorPoints();
+    }
+
+    void OnEnable()
+    {
+        EnsureInitialized();
     }
 
     void Update()
     {
+        EnsureInitialized();
+        if (timer == null || drive == null || drive.BaseBody == null || ros == null) return;
+
         double now = Time.timeAsDouble;
         if (!timer.Tick(now)) return;
 
@@ -68,12 +86,36 @@ public class RobotPosePublisher : MonoBehaviour
         QuaternionMsg orientation = RosConversions.YawToQuaternion(pose.Yaw);
 
         PoseMsg poseMsg = new PoseMsg(new PointMsg(pose.X, pose.Y, 0.0), orientation);
-        ros.Publish(poseTopic, new PoseStampedMsg(header, poseMsg));
+        try
+        {
+            ros.Publish(poseTopic, new PoseStampedMsg(header, poseMsg));
+        }
+        catch
+        {
+            try
+            {
+                ros.RegisterPublisher<PoseStampedMsg>(poseTopic);
+                ros.Publish(poseTopic, new PoseStampedMsg(header, poseMsg));
+            }
+            catch {}
+        }
 
         if (publishTf)
         {
             TransformMsg tf = new TransformMsg(new Vector3Msg(pose.X, pose.Y, 0.0), orientation);
-            ros.Publish(tfTopic, new TFMessageMsg(new[] { new TransformStampedMsg(header, baseFrame, tf) }));
+            try
+            {
+                ros.Publish(tfTopic, new TFMessageMsg(new[] { new TransformStampedMsg(header, baseFrame, tf) }));
+            }
+            catch
+            {
+                try
+                {
+                    ros.RegisterPublisher<TFMessageMsg>(tfTopic);
+                    ros.Publish(tfTopic, new TFMessageMsg(new[] { new TransformStampedMsg(header, baseFrame, tf) }));
+                }
+                catch {}
+            }
         }
     }
 
