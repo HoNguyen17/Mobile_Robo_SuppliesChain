@@ -79,6 +79,10 @@ export const WarehouseMapCanvas: React.FC<WarehouseMapCanvasProps> = ({
     let animId: number;
 
     const render = () => {
+      if (canvas.clientWidth && (canvas.width !== canvas.clientWidth || canvas.height !== canvas.clientHeight)) {
+        canvas.width = canvas.clientWidth;
+        canvas.height = canvas.clientHeight;
+      }
       const width = canvas.width;
       const height = canvas.height;
 

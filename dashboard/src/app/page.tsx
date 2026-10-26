@@ -136,7 +136,7 @@ export default function DashboardPage() {
             }`}
           >
             <Radio className="w-3.5 h-3.5" />
-            {isDemo ? 'Đang chạy Demo' : 'Chạy Thử Demo'}
+            {isDemo ? 'Tắt Chế Độ Offline Demo' : 'Chế độ Demo Ảo (Offline)'}
           </button>
 
           {/* Reconnect Button */}
@@ -149,6 +149,24 @@ export default function DashboardPage() {
           </button>
         </div>
       </header>
+
+      {/* Offline Demo Warning Banner */}
+      {isDemo && (
+        <div className="bg-amber-500/20 border-b border-amber-500/40 px-6 py-2.5 text-xs text-amber-200 flex flex-wrap items-center justify-between gap-2 shadow-lg">
+          <div className="flex items-center gap-2">
+            <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping"></span>
+            <span>
+              ⚠️ <strong>Chế độ Mô phỏng Ảo (Offline Demo) đang BẬT:</strong> Robot đang chạy hoạt họa giả lập trên web và <strong>KHÔNG</strong> gửi lệnh điều khiển đến Unity 3D!
+            </span>
+          </div>
+          <button
+            onClick={handleToggleDemo}
+            className="px-3 py-1 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black rounded-lg text-xs transition shadow"
+          >
+            Tắt Offline Demo & Điều Khiển Unity
+          </button>
+        </div>
+      )}
 
       {/* Connection Architecture & Real-Time Heartbeat Diagnostic Banner */}
       <div className="bg-slate-950/70 border-b border-slate-800/80 px-6 py-2 flex flex-wrap items-center justify-between text-xs gap-3">

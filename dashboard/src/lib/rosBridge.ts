@@ -537,7 +537,10 @@ export class RosBridgeClient {
       return;
     }
 
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.addLog('error', 'Không thể gửi lệnh: Chưa kết nối tới ROSBridge (ws://localhost:9090)! Vui lòng kiểm tra ROS bringup.');
+      return;
+    }
 
     this.ws.send(JSON.stringify({
       op: 'publish',
@@ -574,7 +577,10 @@ export class RosBridgeClient {
       return;
     }
 
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.addLog('error', 'Không thể gửi lệnh: Chưa kết nối tới ROSBridge (ws://localhost:9090)! Vui lòng kiểm tra ROS bringup.');
+      return;
+    }
     const payload = JSON.stringify({
       scenario: scenarioId,
       item_id: box.id,
@@ -590,6 +596,9 @@ export class RosBridgeClient {
       type: 'std_msgs/String',
       msg: { data: payload }
     }));
+
+    // Also dispatch goal directly so navigation starts immediately
+    this.dispatchGoal(box.dockCoord.x, box.dockCoord.y, box.dockCoord.theta);
   }
 
   public cancelNav() {

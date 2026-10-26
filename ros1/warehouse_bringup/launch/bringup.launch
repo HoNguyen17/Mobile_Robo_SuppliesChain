@@ -38,7 +38,7 @@
     <param name="publish_frequency" type="double" value="50.0"/>
   </node>
 
-  <arg name="mission"   default="false" doc="Start the mission node of warehouse_mission"/>
+  <arg name="mission"   default="true" doc="Start the mission node of warehouse_mission"/>
   <arg name="dashboard" default="true" doc="Start rosbridge_websocket for the Web Dashboard"/>
 
   <include if="$(arg nav)" file="$(find turtlebot_control)/launch/navigation.launch"/>
