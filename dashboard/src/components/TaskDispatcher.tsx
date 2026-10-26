@@ -23,7 +23,8 @@ import {
   Sliders,
   ChevronRight,
   Radio,
-  Eye
+  Eye,
+  User
 } from 'lucide-react';
 
 interface TaskDispatcherProps {
@@ -51,6 +52,7 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
   const [selectedBoxId, setSelectedBoxId] = useState<number>(telemetry.selectedBoxId || 3);
   const [selectedDrop, setSelectedDrop] = useState<string>('HomePoint');
   const [selectedScenario, setSelectedScenario] = useState<string>('S-00');
+  const [npcActive, setNpcActive] = useState<boolean>(true);
 
   const selectedBox = CARGO_BOX_CATALOG.find((b) => b.id === selectedBoxId) || CARGO_BOX_CATALOG[2];
   const dropCoord = dropStations[selectedDrop] || { x: 6.32, y: 5.87, name: 'Trạm Chính' };
@@ -495,24 +497,41 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
         </div>
       )}
 
-      {/* Bottom Testing Controls: Obstacle Toggle & Emergency Stop */}
+      {/* Bottom Testing Controls: Obstacle Toggle, NPC Patrol & Emergency Stop */}
       <div className="flex gap-2 pt-2 border-t border-slate-800/80">
         <button
+          onClick={() => {
+            const next = !npcActive;
+            setNpcActive(next);
+            rosBridge.toggleNpc(next);
+          }}
+          className={`flex-1 flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-xl text-xs font-bold transition active:scale-[0.98] border ${
+            npcActive
+              ? 'bg-purple-600/25 border-purple-400 text-purple-200 shadow-lg shadow-purple-600/20'
+              : 'bg-slate-900 border-slate-700 text-slate-400 hover:text-slate-200'
+          }`}
+          title="Bật/Tắt công nhân NPC tuần tra qua lại lối đi để kiểm thử né vật cản động A* vs D* Lite (Phím tắt 'H' trong Unity)"
+        >
+          <User className="w-4 h-4 text-purple-400" />
+          <span>NPC ({npcActive ? 'BẬT' : 'TẮT'})</span>
+        </button>
+
+        <button
           onClick={() => rosBridge.toggleObstacle()}
-          className="flex-1 flex items-center justify-center gap-1.5 py-3 px-3 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 rounded-xl text-xs font-bold transition active:scale-[0.98]"
+          className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-2 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/40 rounded-xl text-xs font-bold transition active:scale-[0.98]"
           title="Thả hoặc Xóa vật cản đỏ 2.5m phía trước xe để kiểm thử LiDAR và A* Dynamic Replanning"
         >
           <ShieldAlert className="w-4 h-4 text-amber-400" />
-          VẬT CẢN (O / 0)
+          <span>VẬT CẢN (O)</span>
         </button>
 
         <button
           onClick={handleEmergencyStop}
-          className="flex-1 flex items-center justify-center gap-1.5 py-3 px-3 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/50 rounded-xl text-xs font-bold tracking-wide transition active:scale-[0.98]"
+          className="flex-1 flex items-center justify-center gap-1.5 py-2.5 px-2 bg-rose-600/20 hover:bg-rose-600/30 text-rose-300 border border-rose-500/50 rounded-xl text-xs font-bold tracking-wide transition active:scale-[0.98]"
           title="Dừng khẩn cấp / Hủy lệnh chạy"
         >
           <Octagon className="w-4 h-4 text-rose-400" />
-          DỪNG KHẨN CẤP
+          <span>DỪNG LẠI</span>
         </button>
       </div>
     </div>

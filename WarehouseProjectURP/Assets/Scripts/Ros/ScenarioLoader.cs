@@ -20,11 +20,15 @@ public class ScenarioLoader : MonoBehaviour
     public Vector3 defaultStartUnityPos = new Vector3(0.20f, 0.08f, 20.04f);
     public Vector3 defaultStartUnityEuler = Vector3.zero;
 
+    [Tooltip("Spawns an animated humanoid worker patrolling across the main aisle by default to test dynamic avoidance.")]
+    public bool spawnHumanoidPatrol = true;
+
     private ROSConnection ros;
     private DiffDriveController drive;
     private GameObject scenarioObstacleContainer;
     private GameObject manualDynamicObstacle;
     private GameObject prePlacedDraggableObstacle;
+    private GameObject humanoidWorkerObj;
 
     void Start()
     {
@@ -36,6 +40,26 @@ public class ScenarioLoader : MonoBehaviour
 
         // Pre-place a non-static, draggable obstacle in the main warehouse aisle for easy mouse-dragging
         SpawnDraggableAisleObstacle();
+
+        // Spawn a procedural high-vis humanoid worker patrolling the central aisle by default
+        SpawnDefaultPatrollingHumanoid();
+    }
+
+    private void SpawnDefaultPatrollingHumanoid()
+    {
+        humanoidWorkerObj = GameObject.Find("Warehouse_Humanoid_Worker");
+        if (humanoidWorkerObj == null)
+        {
+            humanoidWorkerObj = new GameObject("Warehouse_Humanoid_Worker");
+            humanoidWorkerObj.transform.position = new Vector3(-7.5f, 0f, 2.0f);
+            var worker = humanoidWorkerObj.AddComponent<HumanoidWorker>();
+            worker.waypointA = new Vector3(-7.5f, 0f, 2.0f);
+            worker.waypointB = new Vector3(7.5f, 0f, 2.0f);
+            worker.speedMps = 0.6f;
+            worker.worldScale = 4.0f;
+            worker.isPatrolling = spawnHumanoidPatrol;
+            Debug.Log("[ScenarioLoader] High-Vis Humanoid Warehouse Worker spawned and patrolling aisle for A* vs D* Lite testing.");
+        }
     }
 
     void Update()
@@ -282,22 +306,18 @@ public class ScenarioLoader : MonoBehaviour
 
     private GameObject CreateCrossingNpc(Vector3 waypointA, Vector3 waypointB, float speed, string name)
     {
-        GameObject npc = GameObject.CreatePrimitive(PrimitiveType.Capsule);
-        npc.name = name;
+        GameObject npc = GameObject.Find(name);
+        if (npc == null) npc = new GameObject(name);
         SetTagSafely(npc, "NPC");
         npc.isStatic = false;
-        npc.transform.SetParent(scenarioObstacleContainer.transform);
-        npc.transform.localScale = new Vector3(1.2f, 2.0f, 1.2f);
+        if (scenarioObstacleContainer != null) npc.transform.SetParent(scenarioObstacleContainer.transform);
 
-        var rb = npc.AddComponent<Rigidbody>();
-        rb.isKinematic = true;
-        rb.useGravity = false;
-
-        var mover = npc.AddComponent<NpcMover>();
-        mover.waypointA = waypointA;
-        mover.waypointB = waypointB;
-        mover.speedRobotMps = speed;
-        mover.worldScale = 4.0f;
+        var worker = npc.GetComponent<HumanoidWorker>() ?? npc.AddComponent<HumanoidWorker>();
+        worker.waypointA = waypointA;
+        worker.waypointB = waypointB;
+        worker.speedMps = speed;
+        worker.worldScale = 4.0f;
+        worker.isPatrolling = true;
 
         return npc;
     }

@@ -298,46 +298,45 @@ public class ItemCarrier : MonoBehaviour
         ArticulationBody artBody = (movingBody != null) ? movingBody.GetComponent<ArticulationBody>() : null;
         if (artBody == null && drive != null) artBody = drive.GetComponentInChildren<ArticulationBody>();
 
-        // 1. Smoothly square up robot heading to face the shelf box squarely
+        // 1. Determine shelf row orientation and perpendicular approach normal:
+        // Row 3 (X > 5): Shelf is at X ~ +12.50, boxes at X = 11.90. Robot in aisle at X ~ 9.5 approaches facing +X (Vector3.right, yaw 90 deg).
+        // Row 1 (X < -5): Shelf is at X ~ -12.50, boxes at X = -11.90. Robot in aisle at X ~ -9.5 approaches facing -X (Vector3.left, yaw 270 deg).
+        // Row 2 (|X| <= 5): Shelf is at X ~ 0.00, boxes at X = 0.60. Robot in aisle at X ~ 2.8 approaches facing -X (Vector3.left, yaw 270 deg).
         Vector3 startAislePos = (movingBody != null) ? movingBody.position : transform.position;
         Quaternion startAisleRot = (movingBody != null) ? movingBody.rotation : transform.rotation;
 
         if (movingBody != null && item != null)
         {
-            Vector3 toBox = item.transform.position - movingBody.position;
-            toBox.y = 0f;
-            if (toBox.sqrMagnitude > 0.01f)
+            Vector3 approachDir = (item.transform.position.x > 5.0f) ? Vector3.right : Vector3.left;
+            Quaternion targetRot = Quaternion.LookRotation(approachDir);
+            float targetGraspDist = 2.15f; // Optimal physical reach for OpenMANIPULATOR-X
+
+            // Rotate robot smoothly so it squares up exactly perpendicular to the shelf face
+            float alignDur = 0.40f;
+            float alignEl = 0f;
+            Quaternion startRot = movingBody.rotation;
+            while (alignEl < alignDur)
             {
-                Quaternion targetRot = Quaternion.LookRotation(toBox.normalized);
-                float alignDur = 0.40f;
-                float alignEl = 0f;
-                Quaternion startRot = movingBody.rotation;
-                while (alignEl < alignDur)
-                {
-                    alignEl += Time.deltaTime;
-                    float t = Mathf.SmoothStep(0f, 1f, alignEl / alignDur);
-                    Quaternion curRot = Quaternion.Slerp(startRot, targetRot, t);
-                    if (artBody != null) artBody.TeleportRoot(movingBody.position, curRot);
-                    movingBody.rotation = curRot;
-                    transform.rotation = curRot;
-                    yield return null;
-                }
-                if (artBody != null) artBody.TeleportRoot(movingBody.position, targetRot);
-                movingBody.rotation = targetRot;
-                transform.rotation = targetRot;
+                alignEl += Time.deltaTime;
+                float t = Mathf.SmoothStep(0f, 1f, alignEl / alignDur);
+                Quaternion curRot = Quaternion.Slerp(startRot, targetRot, t);
+                if (artBody != null) artBody.TeleportRoot(movingBody.position, curRot);
+                movingBody.rotation = curRot;
+                transform.rotation = curRot;
+                yield return null;
             }
+            if (artBody != null) artBody.TeleportRoot(movingBody.position, targetRot);
+            movingBody.rotation = targetRot;
+            transform.rotation = targetRot;
 
-            // 2. Precision Inching: Smoothly inch forward to ideal physical grasp distance (2.05m Unity / 0.51m robot)
-            Vector3 toBoxFlat = item.transform.position - movingBody.position;
-            toBoxFlat.y = 0f;
-            float currentDist = toBoxFlat.magnitude;
-            float targetGraspDist = 2.05f; // 2.05m in Unity = 0.51m robot space, optimal reach for OpenMANIPULATOR-X
+            // 2. Precision Inching: Align robot Z exactly with the box Z, and position at targetGraspDist along X
+            Vector3 inchGoalPos = item.transform.position - approachDir * targetGraspDist;
+            inchGoalPos.y = movingBody.position.y;
 
-            if (currentDist > targetGraspDist)
+            float inchDist = Vector3.Distance(movingBody.position, inchGoalPos);
+            if (inchDist > 0.02f)
             {
-                Vector3 inchGoalPos = item.transform.position - toBoxFlat.normalized * targetGraspDist;
-                inchGoalPos.y = movingBody.position.y;
-                float inchDur = Mathf.Clamp((currentDist - targetGraspDist) * 0.40f, 0.35f, 1.2f);
+                float inchDur = Mathf.Clamp(inchDist * 0.45f, 0.35f, 1.2f);
                 float inchEl = 0f;
                 Vector3 preInchPos = movingBody.position;
                 while (inchEl < inchDur)
@@ -345,12 +344,12 @@ public class ItemCarrier : MonoBehaviour
                     inchEl += Time.deltaTime;
                     float t = Mathf.SmoothStep(0f, 1f, inchEl / inchDur);
                     Vector3 curPos = Vector3.Lerp(preInchPos, inchGoalPos, t);
-                    if (artBody != null) artBody.TeleportRoot(curPos, movingBody.rotation);
+                    if (artBody != null) artBody.TeleportRoot(curPos, targetRot);
                     movingBody.position = curPos;
                     transform.position = curPos;
                     yield return null;
                 }
-                if (artBody != null) artBody.TeleportRoot(inchGoalPos, movingBody.rotation);
+                if (artBody != null) artBody.TeleportRoot(inchGoalPos, targetRot);
                 movingBody.position = inchGoalPos;
                 transform.position = inchGoalPos;
             }
@@ -358,7 +357,20 @@ public class ItemCarrier : MonoBehaviour
 
         // 3. Keep box strictly kinematic while resting on shelf to prevent jitter, slip, or premature falls
         Collider itemCol = item.GetComponent<Collider>();
-        if (itemCol != null) itemCol.enabled = true;
+        if (itemCol != null)
+        {
+            itemCol.enabled = true;
+            // Ignore collisions with ALL shelf colliders in the vicinity (within 3.5m radius)
+            // Eliminates "cargo too heavy / caught on shelf pallet" physics snagging completely!
+            Collider[] nearbyShelfCols = Physics.OverlapSphere(item.transform.position, 3.5f);
+            foreach (var sc in nearbyShelfCols)
+            {
+                if (sc != null && sc != itemCol && (sc.CompareTag("Shelf") || sc.name.Contains("Rack") || sc.name.Contains("layer") || sc.name.Contains("pos") || sc.name.Contains("Leg") || sc.name.Contains("Pallet")))
+                {
+                    Physics.IgnoreCollision(itemCol, sc, true);
+                }
+            }
+        }
 
         Rigidbody itemRb = item.GetComponent<Rigidbody>();
         if (itemRb == null) itemRb = item.AddComponent<Rigidbody>();
@@ -446,7 +458,8 @@ public class ItemCarrier : MonoBehaviour
         if (rb == null) rb = item.AddComponent<Rigidbody>();
         rb.isKinematic = false;
         rb.useGravity = true;
-        rb.mass = 10f;
+        rb.mass = 0.5f;
+        rb.collisionDetectionMode = CollisionDetectionMode.Discrete;
 
         var col = item.GetComponent<Collider>();
         if (col != null) col.enabled = true;

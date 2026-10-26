@@ -317,6 +317,7 @@ export class RosBridgeClient {
     this.advertiseTopic('/sim/release_item', 'std_msgs/Empty');
     this.advertiseTopic('/sim/arm_cmd', 'std_msgs/String');
     this.advertiseTopic('/sim/spawn_obstacle', 'std_msgs/Empty');
+    this.advertiseTopic('/sim/spawn_npc', 'std_msgs/Bool');
     this.advertiseTopic('/sim/reset_scenario', 'std_msgs/String');
   }
 
@@ -504,6 +505,21 @@ export class RosBridgeClient {
       topic: '/sim/spawn_obstacle',
       type: 'std_msgs/Empty',
       msg: {}
+    }));
+  }
+
+  public toggleNpc(enabled: boolean = true) {
+    this.addLog('warn', `[NPC WORKER] Gửi /sim/spawn_npc (${enabled ? 'BẬT TUẦN TRA' : 'TẮT'}) tới Unity để kiểm thử né vật cản động A* / D* Lite`);
+    if (this.demoMode) {
+      this.addLog('info', `[DEMO] Nhân viên tuần tra kho đã ${(enabled ? 'bắt đầu di chuyển qua lại lối đi' : 'dừng lại')}`);
+      return;
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({
+      op: 'publish',
+      topic: '/sim/spawn_npc',
+      type: 'std_msgs/Bool',
+      msg: { data: enabled }
     }));
   }
 

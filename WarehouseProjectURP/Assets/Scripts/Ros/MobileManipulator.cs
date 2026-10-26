@@ -159,27 +159,27 @@ public class MobileManipulator : MonoBehaviour
         armBase = armBaseObj.transform;
 
         // ---------------------------------------------------------------------
-        // 5. Joint 2: Shoulder Link (Pitch) - Reach L1 = 0.40m, ZERO GAPS
+        // 5. Joint 2: Shoulder Link (Pitch) - Reach L1 = 0.26m, ZERO GAPS
         // ---------------------------------------------------------------------
         GameObject shoulderObj = new GameObject("Arm_Joint2_Shoulder");
         shoulderObj.transform.SetParent(armBase, false);
         shoulderObj.transform.localPosition = new Vector3(0f, 0.04f, 0f);
         // Rotary bearing housing cylinder along X axis (pitch axis)
         CreateVisualCylinder(shoulderObj, new Vector3(0.09f, 0.05f, 0.09f), GetMetalMaterial(new Color(0.12f, 0.14f, 0.16f)), localOffset: Vector3.zero, localRot: Quaternion.Euler(0f, 0f, 90f));
-        // Link beam spanning from Y=0 to Y=0.40m (center at Y=0.20m)
-        CreateVisualBox(shoulderObj, new Vector3(0.08f, 0.40f, 0.08f), GetMetalMaterial(new Color(0.85f, 0.88f, 0.92f)), localOffset: new Vector3(0f, 0.20f, 0f));
+        // Link beam spanning from Y=0 to Y=0.26m (center at Y=0.13m)
+        CreateVisualBox(shoulderObj, new Vector3(0.08f, 0.26f, 0.08f), GetMetalMaterial(new Color(0.85f, 0.88f, 0.92f)), localOffset: new Vector3(0f, 0.13f, 0f));
         armShoulder = shoulderObj.transform;
 
         // ---------------------------------------------------------------------
-        // 6. Joint 3: Elbow Link (Pitch) - Reach L2 = 0.36m, ZERO GAPS
+        // 6. Joint 3: Elbow Link (Pitch) - Reach L2 = 0.22m, ZERO GAPS
         // ---------------------------------------------------------------------
         GameObject elbowObj = new GameObject("Arm_Joint3_Elbow");
         elbowObj.transform.SetParent(armShoulder, false);
-        elbowObj.transform.localPosition = new Vector3(0f, 0.40f, 0f);
+        elbowObj.transform.localPosition = new Vector3(0f, 0.26f, 0f);
         // Rotary bearing housing cylinder along X axis connecting directly to shoulder link
         CreateVisualCylinder(elbowObj, new Vector3(0.08f, 0.045f, 0.08f), GetMetalMaterial(new Color(0.12f, 0.14f, 0.16f)), localOffset: Vector3.zero, localRot: Quaternion.Euler(0f, 0f, 90f));
-        // Link beam spanning from Y=0 to Y=0.36m (center at Y=0.18m, Industrial Orange)
-        CreateVisualBox(elbowObj, new Vector3(0.07f, 0.36f, 0.07f), GetAccentMaterial(), localOffset: new Vector3(0f, 0.18f, 0f));
+        // Link beam spanning from Y=0 to Y=0.22m (center at Y=0.11m, Industrial Orange)
+        CreateVisualBox(elbowObj, new Vector3(0.07f, 0.22f, 0.07f), GetAccentMaterial(), localOffset: new Vector3(0f, 0.11f, 0f));
         armElbow = elbowObj.transform;
 
         // ---------------------------------------------------------------------
@@ -187,7 +187,7 @@ public class MobileManipulator : MonoBehaviour
         // ---------------------------------------------------------------------
         GameObject wristObj = new GameObject("Arm_Joint4_Wrist");
         wristObj.transform.SetParent(armElbow, false);
-        wristObj.transform.localPosition = new Vector3(0f, 0.36f, 0f);
+        wristObj.transform.localPosition = new Vector3(0f, 0.22f, 0f);
         // Wrist bearing housing cylinder along X axis
         CreateVisualCylinder(wristObj, new Vector3(0.07f, 0.04f, 0.07f), GetMetalMaterial(new Color(0.12f, 0.14f, 0.16f)), localOffset: Vector3.zero, localRot: Quaternion.Euler(0f, 0f, 90f));
         // Wrist palm base extending forward
@@ -249,9 +249,9 @@ public class MobileManipulator : MonoBehaviour
     {
         if (mastCarriage != null) mastCarriage.localPosition = new Vector3(0f, minMastHeight, 0f);
         if (armBase != null) armBase.localRotation = Quaternion.Euler(0f, 0f, 0f);
-        if (armShoulder != null) armShoulder.localRotation = Quaternion.Euler(-60f, 0f, 0f);
-        if (armElbow != null) armElbow.localRotation = Quaternion.Euler(120f, 0f, 0f);
-        if (armWrist != null) armWrist.localRotation = Quaternion.Euler(-60f, 0f, 0f);
+        if (armShoulder != null) armShoulder.localRotation = Quaternion.Euler(-45f, 0f, 0f);
+        if (armElbow != null) armElbow.localRotation = Quaternion.Euler(95f, 0f, 0f);
+        if (armWrist != null) armWrist.localRotation = Quaternion.Euler(-50f, 0f, 0f);
         SetGripperOpenImmediate(false);
         currentState = ManipulatorState.Stowed;
     }
@@ -330,9 +330,10 @@ public class MobileManipulator : MonoBehaviour
         Quaternion eStart = armElbow.localRotation;
         Quaternion wStart = armWrist.localRotation;
 
-        Quaternion sReach = Quaternion.Euler(46f, 0f, 0f);
+        // Mathematical horizontal reach pose: 98 - 18 - 80 = 0 deg (parallel to shelf and floor)
+        Quaternion sReach = Quaternion.Euler(98f, 0f, 0f);
         Quaternion eReach = Quaternion.Euler(-18f, 0f, 0f);
-        Quaternion wReach = Quaternion.Euler(-28f, 0f, 0f);
+        Quaternion wReach = Quaternion.Euler(-80f, 0f, 0f);
 
         float reachDur = 0.60f;
         float elapsed = 0f;
@@ -357,16 +358,16 @@ public class MobileManipulator : MonoBehaviour
             targetBox.transform.SetParent(armWrist, true);
         }
 
-        // 5b. Vertical Liftoff: Mast lifts carriage by +0.12m so box physically clears shelf pallet beam
-        Vector3 liftGoal = mastCarriage.localPosition + new Vector3(0f, 0.12f, 0f);
+        // 5b. Vertical Liftoff: Mast lifts carriage by +0.10m so box physically clears shelf pallet beam
+        Vector3 liftGoal = mastCarriage.localPosition + new Vector3(0f, 0.10f, 0f);
         yield return InterpolateTransform(mastCarriage, mastCarriage.localPosition, liftGoal, mastCarriage.localRotation, mastCarriage.localRotation, 0.35f);
 
         // 6. Retract Arm and Seat box onto Cargo Tray
         currentState = ManipulatorState.Carrying;
         elapsed = 0f;
         float retractDur = 0.70f;
-        Quaternion sTray = Quaternion.Euler(-50f, 0f, 0f);
-        Quaternion eTray = Quaternion.Euler(100f, 0f, 0f);
+        Quaternion sTray = Quaternion.Euler(-45f, 0f, 0f);
+        Quaternion eTray = Quaternion.Euler(95f, 0f, 0f);
         Quaternion wTray = Quaternion.Euler(-50f, 0f, 0f);
 
         while (elapsed < retractDur)
@@ -407,7 +408,7 @@ public class MobileManipulator : MonoBehaviour
         currentState = ManipulatorState.Placing;
 
         // 1. Lift Mast carriage slightly
-        yield return InterpolateTransform(mastCarriage, mastCarriage.localPosition, new Vector3(0f, 0.35f, 0f), mastCarriage.localRotation, mastCarriage.localRotation, 0.35f);
+        yield return InterpolateTransform(mastCarriage, mastCarriage.localPosition, new Vector3(0f, 0.25f, 0f), mastCarriage.localRotation, mastCarriage.localRotation, 0.35f);
 
         // 2. Parent carriedBox back to armWrist so arm extends it forward
         if (carriedBox != null)
@@ -420,9 +421,9 @@ public class MobileManipulator : MonoBehaviour
         Quaternion eStart = armElbow.localRotation;
         Quaternion wStart = armWrist.localRotation;
 
-        Quaternion sPlace = Quaternion.Euler(46f, 0f, 0f);
+        Quaternion sPlace = Quaternion.Euler(98f, 0f, 0f);
         Quaternion ePlace = Quaternion.Euler(-18f, 0f, 0f);
-        Quaternion wPlace = Quaternion.Euler(-28f, 0f, 0f);
+        Quaternion wPlace = Quaternion.Euler(-80f, 0f, 0f);
 
         float dur = 0.60f;
         float elapsed = 0f;
@@ -439,7 +440,7 @@ public class MobileManipulator : MonoBehaviour
         // 4. Open Gripper Jaws wide to release
         yield return AnimateGripper(true, 0.35f);
 
-        // 5. Release Box onto Pallet with realistic gravity
+        // 5. Release Box onto Pallet with realistic gravity (0.5kg)
         if (carriedBox != null)
         {
             carriedBox.transform.SetParent(null, true);
@@ -450,10 +451,10 @@ public class MobileManipulator : MonoBehaviour
             if (rb == null) rb = carriedBox.AddComponent<Rigidbody>();
             rb.isKinematic = false;
             rb.useGravity = true;
-            rb.mass = 10f;
+            rb.mass = 0.5f;
             rb.velocity = Vector3.zero;
             rb.angularVelocity = Vector3.zero;
-            rb.collisionDetectionMode = CollisionDetectionMode.ContinuousDynamic;
+            rb.collisionDetectionMode = CollisionDetectionMode.Discrete;
 
             // Re-enable collisions
             Collider boxCol = carriedBox.GetComponent<Collider>();
@@ -472,8 +473,8 @@ public class MobileManipulator : MonoBehaviour
         {
             elapsed += Time.deltaTime;
             float t = Mathf.SmoothStep(0f, 1f, elapsed / 0.45f);
-            armShoulder.localRotation = Quaternion.Slerp(sPlace, Quaternion.Euler(-50f, 0f, 0f), t);
-            armElbow.localRotation = Quaternion.Slerp(ePlace, Quaternion.Euler(100f, 0f, 0f), t);
+            armShoulder.localRotation = Quaternion.Slerp(sPlace, Quaternion.Euler(-45f, 0f, 0f), t);
+            armElbow.localRotation = Quaternion.Slerp(ePlace, Quaternion.Euler(95f, 0f, 0f), t);
             armWrist.localRotation = Quaternion.Slerp(wPlace, Quaternion.Euler(-50f, 0f, 0f), t);
             yield return null;
         }
@@ -488,9 +489,9 @@ public class MobileManipulator : MonoBehaviour
     {
         currentState = ManipulatorState.Reaching;
         yield return AnimateGripper(true, 0.3f);
-        yield return InterpolateTransform(armShoulder, armShoulder.localRotation, Quaternion.Euler(25f, 0f, 0f), 0.5f);
-        yield return InterpolateTransform(armElbow, armElbow.localRotation, Quaternion.Euler(-30f, 0f, 0f), 0.5f);
-        yield return InterpolateTransform(armWrist, armWrist.localRotation, Quaternion.Euler(5f, 0f, 0f), 0.4f);
+        yield return InterpolateTransform(armShoulder, armShoulder.localRotation, Quaternion.Euler(98f, 0f, 0f), 0.5f);
+        yield return InterpolateTransform(armElbow, armElbow.localRotation, Quaternion.Euler(-18f, 0f, 0f), 0.5f);
+        yield return InterpolateTransform(armWrist, armWrist.localRotation, Quaternion.Euler(-80f, 0f, 0f), 0.4f);
         onComplete?.Invoke();
     }
 
