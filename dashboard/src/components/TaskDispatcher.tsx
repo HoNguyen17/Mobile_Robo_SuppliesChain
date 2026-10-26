@@ -152,11 +152,16 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
 
   // Start complete real scenario mission
   const handleStartScenarioMission = () => {
+    setAutoMissionState('NAV_TO_SHELF');
     rosBridge.addLog(
       'info',
       `[ROS FSM KÍCH HOẠT] Khởi chạy kịch bản ${selectedScenario} cho kiện [${selectedBox.code}] tại kệ ${selectedBox.rackId} -> Dừng 3s gắp hàng -> Chở về ${dropCoord.name} -> Dỡ hàng.`
     );
-    rosBridge.startMission(selectedScenario, selectedBoxId);
+    rosBridge.resetScenario(selectedScenario);
+    setTimeout(() => {
+      rosBridge.startMission(selectedScenario, selectedBoxId);
+      rosBridge.dispatchGoal(selectedBox.dockCoord.x, selectedBox.dockCoord.y, selectedBox.dockCoord.theta);
+    }, 400);
   };
 
   const handleEmergencyStop = () => {

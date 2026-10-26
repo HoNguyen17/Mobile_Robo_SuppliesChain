@@ -33,6 +33,11 @@ public class ScenarioLoader : MonoBehaviour
     void Start()
     {
         drive = GetComponent<DiffDriveController>();
+        if (transform.position.sqrMagnitude > 0.01f)
+        {
+            defaultStartUnityPos = transform.position;
+            defaultStartUnityEuler = transform.eulerAngles;
+        }
         ros = ROSConnection.GetOrCreateInstance();
         try { ros.RegisterPublisher<StringMsg>(ackTopic); } catch {}
         ros.Subscribe<StringMsg>(resetTopic, OnResetScenario);

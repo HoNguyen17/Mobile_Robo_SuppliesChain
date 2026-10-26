@@ -21,6 +21,7 @@
     <arg name="model"    value="$(arg model)"/>
     <arg name="rviz"     value="$(arg rviz)"/>
     <arg name="nav"      value="false"/>
+    <arg name="mission"  value="true"/>
   </include>
 
   <!-- Include D* Lite navigation -->
