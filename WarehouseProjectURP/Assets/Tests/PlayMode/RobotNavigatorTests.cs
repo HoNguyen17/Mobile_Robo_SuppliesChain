@@ -58,7 +58,7 @@ public class RobotNavigatorTests
         // Unity-only mission itself (a second call is harmless if Auto Start was left on).
         nav.GetType().GetMethod("GoToTarget").Invoke(nav, null);
 
-        bool sawTarget = false, sawHome = false, tipped = false;
+        bool sawTarget = false, sawHome = false;
         string last = "";
         float minDistTarget = float.MaxValue, minUp = 1f;
         float t0 = Time.time;

@@ -49,7 +49,6 @@ public class MobileManipulator : MonoBehaviour
     private DiffDriveController drive;
     private Rigidbody armWristRb;
     private bool isAssembled = false;
-    private FixedJoint activeCargoJoint = null;
 
     void Awake()
     {
