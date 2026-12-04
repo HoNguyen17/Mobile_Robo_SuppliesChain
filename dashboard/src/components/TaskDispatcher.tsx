@@ -7,6 +7,7 @@ import {
   CARGO_BOX_CATALOG,
   CargoBoxItem
 } from '@/lib/rosBridge';
+import { PlannerSelector } from '@/components/PlannerSelector';
 import {
   Play,
   Octagon,
@@ -47,14 +48,51 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
   };
 
   // State
-  const [activeTab, setActiveTab] = useState<'boxes' | 'manipulator' | 'scenarios'>('boxes');
-  const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'Standard' | 'Fragile' | 'Hazardous'>('ALL');
+  const [slotCatalog, setSlotCatalog] = useState<CargoBoxItem[]>(CARGO_BOX_CATALOG);
+  const [activeTab, setActiveTab] = useState<'boxes' | 'manipulator' | 'scenarios' | 'planners'>('boxes');
+  const [categoryFilter, setCategoryFilter] = useState<'ALL' | 'Standard' | 'Fragile' | 'Heavy'>('ALL');
+  const [levelFilter, setLevelFilter] = useState<'ALL' | 0 | 1 | 2 | 3>('ALL');
+  const [bayFilter, setBayFilter] = useState<'ALL' | 0 | 1 | 2>('ALL');
+  const [showAll144, setShowAll144] = useState<boolean>(false);
   const [selectedBoxId, setSelectedBoxId] = useState<number>(telemetry.selectedBoxId || 3);
   const [selectedDrop, setSelectedDrop] = useState<string>('HomePoint');
   const [selectedScenario, setSelectedScenario] = useState<string>('S-00');
   const [npcActive, setNpcActive] = useState<boolean>(true);
 
-  const selectedBox = CARGO_BOX_CATALOG.find((b) => b.id === selectedBoxId) || CARGO_BOX_CATALOG[2];
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/api/slots')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled || !data || !Array.isArray(data.slots)) return;
+        const mapped: CargoBoxItem[] = data.slots.map((s: any) => ({
+          id: Number(s.box_id),
+          code: String(s.code),
+          sku: String(s.sku),
+          name: String(s.name),
+          category: (s.category === 'Fragile' || s.category === 'Heavy' ? s.category : 'Standard'),
+          weightKg: Number(s.mass_kg),
+          rackId: String(s.rack_id),
+          slot: String(s.slot_id),
+          level: Number(s.level),
+          bay: Number(s.bay),
+          populatedDefault: Boolean(s.populated_default),
+          coord: { x: Number(s.box_center_ros?.[0] ?? 0), y: Number(s.box_center_ros?.[1] ?? 0) },
+          dockCoord: {
+            x: Number(s.dock_pose_ros?.x ?? 0),
+            y: Number(s.dock_pose_ros?.y ?? 0),
+            theta: Number(s.dock_pose_ros?.theta ?? 0),
+          },
+          openFaceNormalRos: { x: Number(s.open_face_normal_ros?.[0] ?? 1), y: Number(s.open_face_normal_ros?.[1] ?? 0) },
+          status: 'OnShelf'
+        }));
+        if (mapped.length > 0) setSlotCatalog(mapped);
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, []);
+
+  const selectedBox = slotCatalog.find((b) => b.id === selectedBoxId) || slotCatalog[0];
   const dropCoord = dropStations[selectedDrop] || { x: 6.32, y: 5.87, name: 'Trạm Chính' };
 
   const handleSelectBox = (box: CargoBoxItem) => {
@@ -77,59 +115,7 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
     }
   };
 
-  const [autoMissionState, setAutoMissionState] = useState<'IDLE' | 'NAV_TO_SHELF' | 'PICKING' | 'NAV_TO_DROP' | 'DROPPING' | 'DONE'>('IDLE');
-
-  // Automated Pick-and-Delivery Pipeline Listener
-  useEffect(() => {
-    if (autoMissionState === 'IDLE') return;
-
-    const px = telemetry.pose.x;
-    const py = telemetry.pose.y;
-
-    if (autoMissionState === 'NAV_TO_SHELF') {
-      const dist = Math.hypot(px - selectedBox.dockCoord.x, py - selectedBox.dockCoord.y);
-      if (dist < 0.42) {
-        setAutoMissionState('PICKING');
-        rosBridge.addLog(
-          'info',
-          `[AUTO TIẾP CẬN KỆ THÀNH CÔNG] Robot đã đỗ tại điểm (${px.toFixed(2)}m, ${py.toFixed(2)}m) trước kệ ${selectedBox.rackId}. Kích hoạt cánh tay máy vươn tới thùng [${selectedBox.code}]!`
-        );
-        rosBridge.attachItem(selectedBox.id);
-      }
-    } else if (autoMissionState === 'PICKING') {
-      const ack = telemetry.heartbeat.lastAck;
-      const isAttachAck = ack && ack.cmd === 'attach_item' && ack.ok;
-      if (telemetry.carriedItem && (isAttachAck || telemetry.heartbeat.armState === 'Stowed')) {
-        setAutoMissionState('NAV_TO_DROP');
-        rosBridge.addLog(
-          'info',
-          `[AUTO ĐÃ GẮP THÙNG] Kiện hàng đã được cố định trên khay xe. Bắt đầu hành trình về ${dropCoord.name} (${dropCoord.x.toFixed(2)}m, ${dropCoord.y.toFixed(2)}m)!`
-        );
-        rosBridge.dispatchGoal(dropCoord.x, dropCoord.y, 0);
-      }
-    } else if (autoMissionState === 'NAV_TO_DROP') {
-      const dist = Math.hypot(px - dropCoord.x, py - dropCoord.y);
-      if (dist < 0.45) {
-        setAutoMissionState('DROPPING');
-        rosBridge.addLog(
-          'info',
-          `[AUTO ĐÃ VỀ TRẠM TRẢ HÀNG] Xe đã đến trạm ${dropCoord.name}. Kích hoạt cánh tay hạ thùng hàng xuống pallet...`
-        );
-        rosBridge.releaseItem();
-      }
-    } else if (autoMissionState === 'DROPPING') {
-      const ack = telemetry.heartbeat.lastAck;
-      const isReleaseAck = ack && ack.cmd === 'release_item' && ack.ok;
-      if (isReleaseAck || !telemetry.carriedItem) {
-        setAutoMissionState('DONE');
-        rosBridge.addLog(
-          'success',
-          `[AUTO HOÀN THÀNH TOÀN TRÌNH] Đã hoàn tất chu trình gắp và giao hàng cho kiện [${selectedBox.code}] ${selectedBox.name}!`
-        );
-        setTimeout(() => setAutoMissionState('IDLE'), 3500);
-      }
-    }
-  }, [telemetry.pose, telemetry.carriedItem, telemetry.heartbeat.armState, telemetry.heartbeat.lastAck, autoMissionState, selectedBox, dropCoord]);
+  const isMissionRunning = telemetry.fsmState !== 'Idle' && telemetry.fsmState !== 'Report';
 
   // Dispatch robot to the open aisle docking standoff facing shelf
   const handleDispatchBoxMission = () => {
@@ -140,36 +126,35 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
     rosBridge.dispatchGoal(selectedBox.dockCoord.x, selectedBox.dockCoord.y, selectedBox.dockCoord.theta);
   };
 
-  // Launch full automated end-to-end mission
+  // Launch full automated end-to-end mission via ROS Mission Orchestrator
   const handleStartAutoMission = () => {
-    setAutoMissionState('NAV_TO_SHELF');
     rosBridge.addLog(
       'info',
-      `[KHỞI CHẠY TOÀN TRÌNH TỰ ĐỘNG] Lệnh lấy thùng [${selectedBox.code}] tại kệ ${selectedBox.rackId} -> Gắp hàng -> Chở về ${dropCoord.name} -> Dỡ hàng.`
+      `[KHỞI CHẠY TOÀN TRÌNH FSM] Lệnh lấy thùng [${selectedBox.code}] tại ô ${selectedBox.slot} -> Gắp hàng -> Chở về ${dropCoord.name} -> Dỡ hàng.`
     );
-    rosBridge.dispatchGoal(selectedBox.dockCoord.x, selectedBox.dockCoord.y, selectedBox.dockCoord.theta);
+    rosBridge.startMission('S-00', selectedBoxId, dropCoord, selectedBox);
   };
 
-  // Start complete real scenario mission
+  // Start complete real scenario mission via ROS Mission Orchestrator
   const handleStartScenarioMission = () => {
-    setAutoMissionState('NAV_TO_SHELF');
     rosBridge.addLog(
       'info',
-      `[ROS FSM KÍCH HOẠT] Khởi chạy kịch bản ${selectedScenario} cho kiện [${selectedBox.code}] tại kệ ${selectedBox.rackId} -> Dừng 3s gắp hàng -> Chở về ${dropCoord.name} -> Dỡ hàng.`
+      `[ROS FSM KÍCH HOẠT] Khởi chạy kịch bản ${selectedScenario} cho kiện [${selectedBox.code}] tại ô ${selectedBox.slot} -> Dừng 3s gắp hàng -> Chở về ${dropCoord.name} -> Dỡ hàng.`
     );
     rosBridge.resetScenario(selectedScenario);
-    setTimeout(() => {
-      rosBridge.startMission(selectedScenario, selectedBoxId);
-      rosBridge.dispatchGoal(selectedBox.dockCoord.x, selectedBox.dockCoord.y, selectedBox.dockCoord.theta);
-    }, 400);
+    rosBridge.startMission(selectedScenario, selectedBoxId, dropCoord, selectedBox);
   };
 
   const handleEmergencyStop = () => {
     rosBridge.cancelNav();
   };
 
-  const filteredBoxes = CARGO_BOX_CATALOG.filter(
-    (b) => categoryFilter === 'ALL' || b.category === categoryFilter
+  const filteredBoxes = slotCatalog.filter(
+    (b) =>
+      (showAll144 || b.populatedDefault) &&
+      (categoryFilter === 'ALL' || b.category === categoryFilter) &&
+      (levelFilter === 'ALL' || b.level === levelFilter) &&
+      (bayFilter === 'ALL' || b.bay === bayFilter)
   );
 
   const fsmSteps = [
@@ -222,42 +207,54 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
         })}
       </div>
 
-      {/* 3 Main Navigation Tabs */}
-      <div className="flex rounded-xl bg-slate-950 p-1 border border-slate-800 gap-1">
+      {/* 4 Main Navigation Tabs */}
+      <div className="grid grid-cols-4 rounded-xl bg-slate-950 p-1 border border-slate-800 gap-1">
         <button
           onClick={() => setActiveTab('boxes')}
-          className={`flex-1 py-2 text-xs font-bold rounded-lg transition flex items-center justify-center gap-1.5 ${
+          className={`py-2 px-1 text-[11px] font-bold rounded-lg transition flex items-center justify-center gap-1 ${
             activeTab === 'boxes'
               ? 'bg-amber-500 text-slate-950 shadow-md shadow-amber-500/20 font-black'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          <Package className="w-3.5 h-3.5" />
-          1. Kho Thùng Hàng ({CARGO_BOX_CATALOG.length})
+          <Package className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">1. Hàng ({filteredBoxes.length}/{slotCatalog.length})</span>
         </button>
 
         <button
           onClick={() => setActiveTab('manipulator')}
-          className={`flex-1 py-2 text-xs font-bold rounded-lg transition flex items-center justify-center gap-1.5 ${
+          className={`py-2 px-1 text-[11px] font-bold rounded-lg transition flex items-center justify-center gap-1 ${
             activeTab === 'manipulator'
               ? 'bg-cyan-500 text-slate-950 shadow-md shadow-cyan-500/20 font-black'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          <Wrench className="w-3.5 h-3.5" />
-          2. Cánh Tay Robot
+          <Wrench className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">2. Tay Máy</span>
         </button>
 
         <button
           onClick={() => setActiveTab('scenarios')}
-          className={`flex-1 py-2 text-xs font-bold rounded-lg transition flex items-center justify-center gap-1.5 ${
+          className={`py-2 px-1 text-[11px] font-bold rounded-lg transition flex items-center justify-center gap-1 ${
             activeTab === 'scenarios'
               ? 'bg-indigo-500 text-white shadow-md shadow-indigo-500/20 font-black'
               : 'text-slate-400 hover:text-slate-200'
           }`}
         >
-          <Play className="w-3.5 h-3.5" />
-          3. Kịch Bản FSM
+          <Play className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">3. Kịch Bản</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('planners')}
+          className={`py-2 px-1 text-[11px] font-bold rounded-lg transition flex items-center justify-center gap-1 ${
+            activeTab === 'planners'
+              ? 'bg-emerald-500 text-slate-950 shadow-md shadow-emerald-500/20 font-black'
+              : 'text-slate-400 hover:text-slate-200'
+          }`}
+        >
+          <Sliders className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">4. Thuật Toán</span>
         </button>
       </div>
 
@@ -265,10 +262,9 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
       {activeTab === 'boxes' && (
         <div className="flex flex-col gap-3 flex-1 overflow-y-auto max-h-[380px] pr-1">
           {/* Filter Bar */}
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-slate-300">Chọn thùng hàng trên kệ:</span>
-            <div className="flex gap-1 text-[10px]">
-              {(['ALL', 'Standard', 'Fragile', 'Hazardous'] as const).map((cat) => (
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1 text-[10px]">
+              {(['ALL', 'Fragile', 'Standard', 'Heavy'] as const).map((cat) => (
                 <button
                   key={cat}
                   onClick={() => setCategoryFilter(cat)}
@@ -282,16 +278,49 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
                 </button>
               ))}
             </div>
+            <div className="flex items-center gap-1 text-[10px]">
+              {(['ALL', 0, 1, 2, 3] as const).map((lvl) => (
+                <button
+                  key={String(lvl)}
+                  onClick={() => setLevelFilter(lvl)}
+                  className={`px-1.5 py-0.5 rounded border font-mono transition ${
+                    levelFilter === lvl ? 'bg-cyan-500/20 text-cyan-300 border-cyan-400' : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  {lvl === 'ALL' ? 'L*' : `L${lvl}`}
+                </button>
+              ))}
+              {(['ALL', 0, 1, 2] as const).map((bay) => (
+                <button
+                  key={`b${bay}`}
+                  onClick={() => setBayFilter(bay)}
+                  className={`px-1.5 py-0.5 rounded border font-mono transition ${
+                    bayFilter === bay ? 'bg-amber-500/20 text-amber-300 border-amber-400' : 'bg-slate-950 border-slate-800 text-slate-400'
+                  }`}
+                >
+                  {bay === 'ALL' ? 'P*' : `P${bay}`}
+                </button>
+              ))}
+              <button
+                onClick={() => setShowAll144(!showAll144)}
+                className={`px-1.5 py-0.5 rounded border font-mono transition ${
+                  showAll144 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400' : 'bg-slate-950 border-slate-800 text-slate-400'
+                }`}
+                title="Hiển thị toàn bộ 144 ô kệ"
+              >
+                {showAll144 ? '144ô' : '36ô'}
+              </button>
+            </div>
           </div>
 
           {/* Box Grid */}
           <div className="grid grid-cols-2 gap-2">
-            {filteredBoxes.map((box) => {
+            {filteredBoxes.slice(0, 60).map((box) => {
               const isSelected = box.id === selectedBoxId;
               const catColor =
                 box.category === 'Fragile'
                   ? 'text-cyan-400 border-cyan-500/30 bg-cyan-950/20'
-                  : box.category === 'Hazardous'
+                  : (box.category === 'Heavy' || box.category === 'Hazardous')
                   ? 'text-rose-400 border-rose-500/30 bg-rose-950/20'
                   : 'text-amber-400 border-amber-500/30 bg-amber-950/20';
 
@@ -336,9 +365,9 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 font-bold border border-amber-500/30">
                   Kệ {selectedBox.rackId}
                 </span>
-                {autoMissionState !== 'IDLE' && (
+                {isMissionRunning && (
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 font-bold border border-cyan-500/40 animate-pulse">
-                    Đang chạy: {autoMissionState}
+                    Đang chạy: {telemetry.fsmState}
                   </span>
                 )}
               </div>
@@ -352,24 +381,23 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
               <button
                 onClick={handleDispatchBoxMission}
                 className="py-2 px-3 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-lg text-xs transition border border-slate-700 active:scale-95 flex items-center gap-1.5 shadow"
-                title="Chỉ điều hướng robot đến điểm đỗ trước kệ"
+                title="Chỉ điều hướng robot đến điểm đỗ trước kệ (chưa kích hoạt tay gắp)"
               >
                 <Navigation className="w-3.5 h-3.5 text-cyan-400" />
-                Đến Điểm Đậu
+                Chỉ Tới Kệ (Chưa Gắp)
               </button>
 
               <button
                 onClick={handleStartAutoMission}
-                disabled={autoMissionState !== 'IDLE'}
                 className={`py-2 px-3.5 font-black rounded-lg text-xs transition shadow-lg active:scale-95 flex items-center gap-1.5 ${
-                  autoMissionState !== 'IDLE'
-                    ? 'bg-cyan-600/50 text-cyan-200 cursor-not-allowed border border-cyan-500/30'
+                  isMissionRunning
+                    ? 'bg-cyan-600/80 hover:bg-cyan-500 text-white border border-cyan-400'
                     : 'bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 shadow-amber-500/20'
                 }`}
-                title="Tự động: Đến kệ -> Gắp hàng -> Chở về trạm -> Dỡ hàng"
+                title="Tự động: Đến kệ -> Gắp hàng -> Chở về trạm -> Dỡ hàng (bấm lại để chạy nhiệm vụ mới)"
               >
                 <Truck className="w-3.5 h-3.5" />
-                {autoMissionState !== 'IDLE' ? 'Đang Thực Hiện...' : 'Chạy Toàn Trình Tự Động'}
+                {isMissionRunning ? `FSM: ${telemetry.fsmState} (Chạy Lại)` : 'Chạy Toàn Trình (Tới Kệ → Gắp → Giao)'}
               </button>
             </div>
           </div>
@@ -433,6 +461,58 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
             </button>
           </div>
 
+          {/* Live Zero-Drift Physics Telemetry */}
+          {telemetry.manipulatorTelemetry ? (
+            <div className="p-3 rounded-xl bg-slate-950/90 border border-cyan-500/30 grid grid-cols-3 gap-2 text-[10px] font-mono">
+              <div>
+                <span className="text-slate-500 block">IK Residual</span>
+                <strong className="text-emerald-400">{telemetry.manipulatorTelemetry.ikResidualMm.toFixed(2)} mm</strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Grasp Drift</span>
+                <strong className={telemetry.manipulatorTelemetry.maxDriftMm <= 1.0 ? 'text-emerald-400' : 'text-amber-400'}>
+                  {telemetry.manipulatorTelemetry.maxDriftMm.toFixed(2)} mm
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Coulomb SF</span>
+                <strong className="text-cyan-300">{telemetry.manipulatorTelemetry.gripSafetyFactor.toFixed(2)}x</strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">TCP Gap</span>
+                <strong>{telemetry.manipulatorTelemetry.tcpErrorMm.toFixed(1)} mm</strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Drop Error</span>
+                <strong className={telemetry.manipulatorTelemetry.subCmOk ? 'text-emerald-400' : 'text-amber-400'}>
+                  {telemetry.manipulatorTelemetry.placementErrorCm.toFixed(2)} cm
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">3D SDF Min Clear</span>
+                <strong className={telemetry.manipulatorTelemetry.minSdfClearanceCm >= 1.5 ? 'text-emerald-400' : 'text-amber-400'}>
+                  {telemetry.manipulatorTelemetry.minSdfClearanceCm.toFixed(2)} cm
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">ZMP Margin</span>
+                <strong className={telemetry.manipulatorTelemetry.zmpMarginPct >= 25 ? 'text-emerald-400' : 'text-rose-400'}>
+                  {telemetry.manipulatorTelemetry.zmpMarginPct.toFixed(1)}%
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Dual-Pad / Tilt</span>
+                <strong className={telemetry.manipulatorTelemetry.dualPadContact ? 'text-emerald-400' : 'text-amber-400'}>
+                  {telemetry.manipulatorTelemetry.dualPadContact ? 'YES' : 'WAIT'} / {telemetry.manipulatorTelemetry.settledTiltDeg.toFixed(2)}°
+                </strong>
+              </div>
+              <div>
+                <span className="text-slate-500 block">Phase</span>
+                <strong className="text-white">{telemetry.manipulatorTelemetry.phase}</strong>
+              </div>
+            </div>
+          ) : null}
+
           {/* Direct Physical Control Guide */}
           <div className="p-3 bg-slate-950/60 rounded-xl border border-slate-800 text-[11px] text-slate-400 leading-relaxed">
             💡 <strong>Kiểm tra tức thì trong Unity</strong>: Nhấn phím <strong>G</strong> (Grip/Gắp), <strong>D</strong> (Drop/Dỡ), hoặc <strong>S</strong> (Stow/Gấp tay) ngay trong màn hình Game View của Unity, hoặc nhấn nút trên đây để gửi lệnh ROS WebSocket.
@@ -440,11 +520,11 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
         </div>
       )}
 
-      {/* TAB 3: AUTONOMOUS SCENARIOS (S-00 to S-05) */}
+      {/* TAB 3: AUTONOMOUS SCENARIOS (S-00 to S-06) */}
       {activeTab === 'scenarios' && (
         <div className="flex flex-col gap-3 flex-1 pr-1">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-200">Kịch bản thử nghiệm FSM (S-00 đến S-05):</span>
+            <span className="text-xs font-bold text-slate-200">Kịch bản thử nghiệm FSM (S-00 đến S-06):</span>
             <span className="text-[10px] text-emerald-400 font-semibold">Tự động Chu trình Gắp & Dỡ</span>
           </div>
 
@@ -455,7 +535,8 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
               { id: 'S-02', name: 'Narrow Passage', desc: 'Hành lang hẹp' },
               { id: 'S-03', name: 'Blind Corner', desc: 'Góc cua 90°' },
               { id: 'S-04', name: 'Moving NPC', desc: 'Vật cản di chuyển' },
-              { id: 'S-05', name: 'Corridor Lock', desc: 'Đóng lối đi' }
+              { id: 'S-05', name: 'Corridor Lock', desc: 'Đóng lối đi' },
+              { id: 'S-06', name: 'Peak Traffic', desc: '8 NPC + Giao thông' }
             ].map((scen) => (
               <button
                 key={scen.id}
@@ -494,13 +575,23 @@ export const TaskDispatcher: React.FC<TaskDispatcherProps> = ({
 
           <button
             onClick={handleStartScenarioMission}
-            className="w-full py-3 bg-gradient-to-r from-indigo-600 via-sky-600 to-cyan-500 hover:from-indigo-500 hover:to-cyan-400 text-white font-black rounded-xl text-xs tracking-wider uppercase transition shadow-lg shadow-indigo-500/25 active:scale-98 flex items-center justify-center gap-2"
+            disabled={isMissionRunning}
+            className={`w-full py-3 rounded-xl text-xs tracking-wider uppercase transition shadow-lg active:scale-98 flex items-center justify-center gap-2 font-black ${
+              isMissionRunning
+                ? 'bg-indigo-950/80 text-indigo-300 border border-indigo-500/40 cursor-not-allowed shadow-none'
+                : 'bg-gradient-to-r from-indigo-600 via-sky-600 to-cyan-500 hover:from-indigo-500 hover:to-cyan-400 text-white shadow-indigo-500/25'
+            }`}
           >
-            <Play className="w-4 h-4 fill-white" />
-            CHẠY KỊCH BẢN {selectedScenario} (FSM)
+            <Play className={`w-4 h-4 ${isMissionRunning ? 'text-indigo-400 animate-spin' : 'fill-white'}`} />
+            {isMissionRunning
+              ? `ĐANG CHẠY KỊCH BẢN ${selectedScenario} (${telemetry.fsmState})...`
+              : `CHẠY KỊCH BẢN ${selectedScenario} (FSM)`}
           </button>
         </div>
       )}
+
+      {/* TAB 4: LIVE NAVIGATION ALGORITHM SWITCHER & BENCHMARK */}
+      {activeTab === 'planners' && <PlannerSelector telemetry={telemetry} />}
 
       {/* Bottom Testing Controls: Obstacle Toggle, NPC Patrol & Emergency Stop */}
       <div className="flex gap-2 pt-2 border-t border-slate-800/80">

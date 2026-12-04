@@ -1,15 +1,19 @@
-# Category motion profiles for UC6 Warehouse Robot
+# Category motion profiles for UC6 Industrial AMR Warehouse Robot
 # Values are in robot metres and robot m/s.
 profiles:
   Standard:
-    max_lin: 0.26
-    inflation_radius: 0.35
-    description: "Waffle Pi nominal top speed for standard cargo"
+    max_lin: 0.72
+    inflation_radius: 0.38
+    description: "Fast industrial AMR cruise speed for empty outbound & standard cargo"
   Heavy:
-    max_lin: 0.15
-    inflation_radius: 0.35
-    description: "Reduced speed with caution for heavy cargo"
+    max_lin: 0.54
+    inflation_radius: 0.40
+    description: "Controlled high-payload transport speed (30 kg ZMP safe)"
   Fragile:
-    max_lin: 0.10
-    inflation_radius: 0.50
-    description: "Slow speed with wide safety margin for fragile cargo"
+    max_lin: 0.44
+    inflation_radius: 0.42
+    description: "Smooth low-jerk transport speed with wide corner margin for fragile cargo"
+  Hazardous:
+    max_lin: 0.48
+    inflation_radius: 0.42
+    description: "Safe controlled transport speed for hazardous cargo"

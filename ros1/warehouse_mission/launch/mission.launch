@@ -1,8 +1,8 @@
 <launch>
   <arg name="scenario_id" default="S-00" />
   <arg name="auto_start" default="false" />
-  <arg name="dwell_time_s" default="3.0" />
-  <arg name="leg_timeout_s" default="90.0" />
+  <arg name="dwell_time_s" default="0.6" />
+  <arg name="leg_timeout_s" default="180.0" />
 
   <node pkg="warehouse_mission" type="mission_node.py" name="mission" output="screen" respawn="true">
     <param name="scenario_id" value="$(arg scenario_id)" />

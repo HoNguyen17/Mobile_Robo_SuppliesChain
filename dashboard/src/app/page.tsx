@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useState } from 'react';
-import { rosBridge, TelemetryState } from '@/lib/rosBridge';
+import { rosBridge, TelemetryState, PLANNER_CATALOG, PlannerAlgorithmId } from '@/lib/rosBridge';
 import { WarehouseMapCanvas } from '@/components/WarehouseMapCanvas';
 import { TaskDispatcher } from '@/components/TaskDispatcher';
 import { TelemetryCards } from '@/components/TelemetryCards';
@@ -93,6 +93,23 @@ export default function DashboardPage() {
 
         {/* Status Badges & Controls */}
         <div className="flex items-center gap-2.5">
+          {/* Quick Algorithm Switcher Dropdown */}
+          <div className="flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 px-2.5 py-1 rounded-xl text-xs">
+            <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="text-[10px] text-slate-400 hidden sm:inline">Thuật toán:</span>
+            <select
+              value={telemetry.activePlanner}
+              onChange={(e) => rosBridge.setPlannerAlgorithm(e.target.value as PlannerAlgorithmId)}
+              className="bg-slate-950 border border-slate-700 rounded-lg px-2 py-0.5 text-xs font-bold text-cyan-300 focus:outline-none focus:border-cyan-500"
+            >
+              {PLANNER_CATALOG.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
           {/* Connection Pill */}
           <div className="flex items-center gap-2 bg-slate-900/90 border border-slate-800 px-3 py-1.5 rounded-xl text-xs shadow-sm">
             {telemetry.connected ? (
@@ -305,7 +322,7 @@ export default function DashboardPage() {
         <div className="flex items-center gap-4 font-mono text-[10px]">
           <span>TurtleBot3 Waffle Pi Scale 4</span>
           <span>LDS-01 LiDAR 360°</span>
-          <span>A* Adaptive Inflation</span>
+          <span>{PLANNER_CATALOG.find((p) => p.id === telemetry.activePlanner)?.label || 'A* Adaptive'}</span>
           <span>MySQL 8 Telemetry</span>
         </div>
       </footer>

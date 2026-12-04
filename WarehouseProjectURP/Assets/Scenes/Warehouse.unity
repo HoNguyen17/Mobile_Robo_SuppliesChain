@@ -77763,7 +77763,7 @@ MonoBehaviour:
   autoStart: 0
   autoReturnHome: 1
   waitTimeAtTarget: 2
-  cruiseSpeed: 0.26
+  cruiseSpeed: 0.72
   headingGain: 2
   stoppingDistanceM: 0.15
   homeStoppingDistanceM: 0.2
@@ -77831,11 +77831,11 @@ MonoBehaviour:
   rightWheelName: wheel_right_link
   wheelRadius: 0.033
   wheelSeparation: 0.288
-  maxLinearSpeed: 0.26
-  maxAngularSpeed: 1.82
-  maxLinearAccel: 1
-  maxAngularAccel: 3
-  wheelTorqueLimit: 0.5
+  maxLinearSpeed: 0.85
+  maxAngularSpeed: 2.4
+  maxLinearAccel: 1.8
+  maxAngularAccel: 4.8
+  wheelTorqueLimit: 2
   invertLeftWheel: 0
   invertRightWheel: 0
   holdWhenStopped: 1

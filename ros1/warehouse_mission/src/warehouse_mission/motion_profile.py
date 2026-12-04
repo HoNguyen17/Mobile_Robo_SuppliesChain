@@ -12,6 +12,7 @@ from warehouse_mission.models import (
     CATEGORY_STANDARD,
     CATEGORY_HEAVY,
     CATEGORY_FRAGILE,
+    CATEGORY_HAZARDOUS,
     EVENT_WARNING,
     RunEvent,
 )
@@ -33,6 +34,11 @@ DEFAULT_PROFILES = {
         "max_lin": 0.10,
         "inflation_radius": 0.50,
         "description": "Slow speed with wide safety margin for fragile cargo",
+    },
+    CATEGORY_HAZARDOUS: {
+        "max_lin": 0.12,
+        "inflation_radius": 0.45,
+        "description": "Slow speed with expanded safety margin for hazardous cargo",
     },
 }
 

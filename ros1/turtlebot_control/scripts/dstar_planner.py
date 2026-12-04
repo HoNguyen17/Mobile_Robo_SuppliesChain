@@ -10,6 +10,7 @@ cannot run simultaneously without an explicit name clash or ROS node replacement
 
 Everything is in the ROS "map" frame, in robot metres (ADR-010, ADR-012).
 """
+import json
 import math
 import os
 import sys
@@ -29,6 +30,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dstar_lite import (  # noqa: E402
     DStarLitePlanner,
     IncrementalInflation,
+    clear_local_dynamic_cells,
+    clear_ray_dynamic_cells,
     expand_lidar_hit,
     path_near_points,
 )
@@ -41,10 +44,11 @@ from grid_planner import (  # noqa: E402
     overlay_obstacles,
 )
 from nav_common import ABORTED, NO_PATH, finite_or, leg_result  # noqa: E402
+from planner_registry import MultiAlgorithmPlanner, normalize_algorithm_name  # noqa: E402
 
 SNAP_DISTANCE = 2.0  # m, default of ~snap_distance
 # The map is raw (ADR-012), so the planner must inflate it. Used while /nav/inflation_radius is
-# not set: the footprint reaches 0.257 m from the wheel axis centre, so this leaves about 9 cm.
+# not set: the footprint reaches 0.257 m from the wheel axis centre, while launch/profiles set >= 0.38 m.
 DEFAULT_INFLATION = 0.35  # m
 # s of simulation time: planning from an older pose would start in the wrong place
 POSE_MAX_AGE = 1.0
@@ -71,16 +75,45 @@ class DStarPlanner:
         self._live_inc: Optional[IncrementalInflation] = None
         self._live_maps: Optional[InflatedMaps] = None
         self._live_radius: Optional[float] = None
+        self.active_algorithm: str = normalize_algorithm_name(
+            rospy.get_param("/nav/planner_algorithm", "dstar_lite")
+        )
+        self.registry = MultiAlgorithmPlanner()
 
         self.path_pub = rospy.Publisher("/planned_path", Path, queue_size=1, latch=True)
         self.costmap_pub = rospy.Publisher("/costmap", OccupancyGrid, queue_size=1, latch=True)
         self.result_pub = rospy.Publisher("/nav/leg_result", String, queue_size=10)
+        self.active_planner_pub = rospy.Publisher("/nav/active_planner", String, queue_size=1, latch=True)
         rospy.Subscriber("/map", OccupancyGrid, self.on_map)
         rospy.Subscriber("/robot/pose", PoseStamped, self.on_pose)
         rospy.Subscriber("/scan", LaserScan, self.on_scan)
         rospy.Subscriber("/move_base_simple/goal", PoseStamped, self.on_goal)
+        rospy.Subscriber("/nav/cancel", Empty, self.on_cancel)
         rospy.Subscriber("/nav/replan", Empty, self.on_replan)
-        rospy.loginfo("dstar_planner ready: send a goal to /move_base_simple/goal")
+        rospy.Subscriber("/nav/set_planner", String, self.on_set_planner)
+        self._publish_active_planner(status="ready")
+        rospy.loginfo("dstar_planner ready (algorithm=%s): send a goal to /move_base_simple/goal", self.active_algorithm)
+
+    def _publish_active_planner(self, stats: Optional[Dict[str, Any]] = None, status: str = "active") -> None:
+        payload: Dict[str, Any] = {
+            "algorithm": self.active_algorithm,
+            "local_controller": "dwa" if self.active_algorithm == "dstar_dwa" else ("deep_rl" if self.active_algorithm == "deep_rl" else "pure_pursuit"),
+            "status": status,
+        }
+        if stats:
+            payload.update(stats)
+        try:
+            self.active_planner_pub.publish(String(data=json.dumps(payload)))
+        except Exception:
+            pass
+
+    def on_set_planner(self, msg: String) -> None:
+        algo = normalize_algorithm_name(msg.data)
+        self.active_algorithm = algo
+        rospy.set_param("/nav/planner_algorithm", algo)
+        self._publish_active_planner(status="switched")
+        if self.latest_goal is not None:
+            self.plan_for_goal(self.latest_goal)
 
     def _get_param_cached(self, name: str, default: Any) -> Any:
         now = time.time()
@@ -140,6 +173,9 @@ class DStarPlanner:
         siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
         cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
         robot_yaw = math.atan2(siny_cosp, cosy_cosp)
+        # Account for URDF base_scan offset (-0.064 m behind base_footprint along robot heading)
+        scan_x = robot_x - 0.064 * math.cos(robot_yaw)
+        scan_y = robot_y - 0.064 * math.sin(robot_yaw)
 
         now = rospy.Time.now().to_sec()
         grid = maps.grid
@@ -151,35 +187,50 @@ class DStarPlanner:
         kept_hits = 0
         dropped_hits = 0
         new_cells = []
+        free_rays = []
+        max_ray = msg.range_max if (msg.range_max and math.isfinite(msg.range_max)) else 3.5
         for k, r in enumerate(msg.ranges):
-            if not math.isfinite(r) or r < max(msg.range_min, 0.22) or r > msg.range_max:
-                continue
             beam_angle = msg.angle_min + k * msg.angle_increment
             total_angle = robot_yaw + beam_angle
-            px = robot_x + r * math.cos(total_angle)
-            py = robot_y + r * math.sin(total_angle)
+            ca, sa = math.cos(total_angle), math.sin(total_angle)
+            if not math.isfinite(r):
+                free_rays.append((ca, sa, max_ray))
+                continue
+            if r < max(msg.range_min, 0.22):
+                continue
+            if r > max_ray:
+                free_rays.append((ca, sa, max_ray))
+                continue
+            free_rays.append((ca, sa, r))
+            px = scan_x + r * ca
+            py = scan_y + r * sa
             ci = int(math.floor((px - ox) / res))
             cj = int(math.floor((py - oy) / res))
             if 0 <= ci < w and 0 <= cj < h:
                 # Extrude 0.10m deeper along beam vector into obstacle volume
-                p_depth_x = px + 0.10 * math.cos(total_angle)
-                p_depth_y = py + 0.10 * math.sin(total_angle)
+                p_depth_x = px + 0.10 * ca
+                p_depth_y = py + 0.10 * sa
                 di_depth = int(math.floor((p_depth_x - ox) / res))
                 dj_depth = int(math.floor((p_depth_y - oy) / res))
                 depth_cell = (di_depth, dj_depth) if (0 <= di_depth < w and 0 <= dj_depth < h) else None
 
-                hit_cells, dropped = expand_lidar_hit(grid, ci, cj, depth_cell, filter_static)
+                hit_cells, dropped = expand_lidar_hit(grid, ci, cj, depth_cell, filter_static, static_margin=2)
                 if dropped:
                     dropped_hits += 1
                 else:
                     kept_hits += 1
                     new_cells.extend(hit_cells)
 
+        dyn_ttl = float(self._get_param_cached("~dynamic_obstacle_ttl", 1.5))
+        protected = set(new_cells)
         with self.obstacle_lock:
             for cell in new_cells:
                 self.obstacle_cells[cell] = now
-            # Prune obstacles older than 6 seconds (e.g. moving NPCs)
-            expire_time = now - 6.0
+            # Erase moving-NPC ghost trails in free space seen directly by LiDAR rays
+            for ca, sa, ray_d in free_rays:
+                clear_ray_dynamic_cells(self.obstacle_cells, grid, scan_x, scan_y, ca, sa, ray_d, protected)
+            # Prune expired dynamic obstacles (default 1.5s TTL vs old 6.0s ghost wall)
+            expire_time = now - dyn_ttl
             self.obstacle_cells = {
                 c: t for c, t in self.obstacle_cells.items() if t >= expire_time
             }
@@ -223,7 +274,7 @@ class DStarPlanner:
             curr_obstacle_points
             and self.current_path_corners
             and self.latest_goal is not None
-            and (now - self.last_auto_replan_time >= 1.0)
+            and (now - self.last_auto_replan_time >= 1.8)
         ):
             if self.is_path_blocked(robot_x, robot_y, curr_obstacle_points, radius=check_radius):
                 rospy.loginfo(
@@ -286,14 +337,31 @@ class DStarPlanner:
             obstacle_points,
             (rx, ry),
             radius,
-            max_range=3.5,
+            max_range=2.0,
         )
 
     def on_goal(self, msg: PoseStamped) -> None:
         self.latest_goal = msg
         self.plan_for_goal(msg)
 
+    def on_cancel(self, _msg: Empty) -> None:
+        if self.latest_goal is not None or self.current_path_corners is not None:
+            rospy.loginfo("Goal cancelled (/nav/cancel): clearing active D* planner goal.")
+        self.latest_goal = None
+        self.current_path_corners = None
+
     def on_replan(self, _msg: Empty) -> None:
+        if self.maps is not None and self.pose is not None:
+            with self.obstacle_lock:
+                pruned = clear_local_dynamic_cells(
+                    self.obstacle_cells,
+                    self.maps.grid,
+                    self.pose.pose.position.x,
+                    self.pose.pose.position.y,
+                    clear_radius=0.50,
+                )
+            if pruned:
+                rospy.loginfo("Cleared %d local dynamic cells around robot before replanning.", pruned)
         if self.latest_goal is not None:
             rospy.loginfo("Replan requested: searching alternative path around obstacles...")
             self.plan_for_goal(self.latest_goal)
@@ -320,26 +388,47 @@ class DStarPlanner:
 
         with self.obstacle_lock:
             t_obs0 = time.time()
-            planner.set_obstacles(self.obstacle_cells.keys())
+            obstacle_cells = list(self.obstacle_cells.keys())
+            planner.set_obstacles(obstacle_cells)
             set_obs_ms = (time.time() - t_obs0) * 1000.0
             obstacle_points = [
                 (maps.grid.ox + (ci + 0.5) * maps.grid.res, maps.grid.oy + (cj + 0.5) * maps.grid.res)
-                for ci, cj in self.obstacle_cells.keys()
+                for ci, cj in obstacle_cells
             ]
 
         t0 = time.time()
 
-        # Multi-stage adaptive inflation: try safe inflation, then tighter if corridor is constricted
-        # Guarantee safe clearance: try wide inflation (0.40m), then nominal (0.35m),
-        # down to 0.28m floor. Never go below 0.28m so robot (radius 0.21m) never touches obstacle!
-        candidate_radii = [max(radius, 0.40), radius]
-        if radius > 0.30:
-            candidate_radii.append(0.30)
-        candidate_radii.append(0.28)
+        # Multi-stage adaptive inflation: when live industrial profile >= 0.38 m is active, prefer 0.44 m
+        # corner-safe clearance around racks, falling back through 0.40 m, radius, 0.34 m, and 0.30 m.
+        preferred = max(radius, 0.44) if radius >= 0.38 else max(radius, 0.40)
+        candidate_radii = [preferred, max(radius, 0.40), radius, 0.34, 0.30]
         radii_to_try = []
         for r_val in candidate_radii:
             if r_val not in radii_to_try:
                 radii_to_try.append(r_val)
+
+        if self.active_algorithm not in ("dstar_lite", "dstar_dwa"):
+            try:
+                corners, chosen_grid, chosen_r, r_stats = self.registry.plan(
+                    self.active_algorithm,
+                    maps,
+                    planner,
+                    obstacle_cells,
+                    obstacle_points,
+                    start,
+                    goal,
+                    self.snap_distance,
+                    radii_to_try,
+                    now=rospy.Time.now().to_sec(),
+                )
+            except NoPath:
+                return self.abort("No path found around obstacles")
+            self.current_path_radius = chosen_r
+            self.publish_path(corners)
+            self.publish_costmap(chosen_grid)
+            r_stats["dynamic_obstacles"] = len(obstacle_points)
+            self._publish_active_planner(stats=r_stats, status="planned")
+            return
 
         try:
             corners = planner.plan(
@@ -404,6 +493,17 @@ class DStarPlanner:
 
         length = sum(
             math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(corners, corners[1:])
+        )
+        self._publish_active_planner(
+            stats={
+                "algorithm": self.active_algorithm,
+                "plan_ms": round((time.time() - t0) * 1000.0, 2),
+                "nodes_expanded": int(expanded),
+                "path_length_m": round(length, 3),
+                "local_controller": "dwa" if self.active_algorithm == "dstar_dwa" else "pure_pursuit",
+                "dynamic_obstacles": len(obstacle_points),
+            },
+            status="planned",
         )
         rospy.loginfo(
             "Planned: %d corners, %.1f m, %.0f ms, inflation %.2f m (%d dynamic obstacles), expanded=%d, rebuilt=%s, level=%d, search=%.0f ms, changed=%d, set_obs=%.0f ms, costmap_inflate=%.0f ms, costmap_pub=%.0f ms, path_pub=%.0f ms, path_ready=%.0f ms, cpu=%.0f ms, build=%.0f ms, sync=%.0f ms, cells=%.0f ms, compute=%.0f ms, path=%.0f ms, format=%.0f ms, raw=+%d/-%d",

@@ -23,11 +23,13 @@ public class CmdVelSubscriber : MonoBehaviour
     private ROSConnection ros;
     private DiffDriveController drive;
     private TurtleBotNavigator navigator;
+    private ItemCarrier itemCarrier;
 
     void Start()
     {
         drive = GetComponent<DiffDriveController>();
         navigator = GetComponent<TurtleBotNavigator>();
+        itemCarrier = GetComponent<ItemCarrier>();
         ros = ROSConnection.GetOrCreateInstance();
         ros.Subscribe<TwistMsg>(topic, OnCmdVel);
     }
@@ -40,6 +42,8 @@ public class CmdVelSubscriber : MonoBehaviour
     private void OnCmdVel(TwistMsg msg)
     {
         if (this == null || !enabled) return;
+        if (itemCarrier == null) itemCarrier = GetComponent<ItemCarrier>();
+        if (itemCarrier != null && itemCarrier.IsManipulating) return; // Yield wheels cleanly to precision docking/picking
 
         if (takeOverFromUnityNavigator && navigator != null && navigator.enabled)
         {

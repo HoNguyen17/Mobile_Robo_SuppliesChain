@@ -14,9 +14,12 @@ from path_tracker import (
     K_LIN,
     MAX_ANG,
     STALE,
+    LocalSafetyController,
     PathTracker,
     check_flank_obstacle,
     check_frontal_obstacle,
+    check_rear_obstacle,
+    compute_side_clearance,
     normalize,
     yaw_from_quaternion,
 )
@@ -248,6 +251,8 @@ class FrontalObstacleTest(unittest.TestCase):
 
         tracker.set_path([(0.0, 0.0), (1.0, 0.0)])
         self.assertTrue(tracker.active)
+        self.assertEqual(tracker.corners, ((0.0, 0.0), (1.0, 0.0)))
+        self.assertEqual(tracker.index, 1)
         tracker.arrive()
         self.assertFalse(tracker.active)
 
@@ -292,6 +297,91 @@ class FlankObstacleTest(unittest.TestCase):
             ranges, angle_min=0.0, angle_inc=math.radians(1.0), range_min=0.12, range_max=3.5, side_dist=0.28
         )
         self.assertIsNone(res)
+
+
+class RearAndRecoveryTest(unittest.TestCase):
+    def test_detects_rear_obstacle_behind_robot(self):
+        ranges = [5.0] * 360
+        ranges[180] = 0.28  # directly behind at 180 deg
+        res = check_rear_obstacle(
+            ranges, angle_min=0.0, angle_inc=math.radians(1.0), range_min=0.12, range_max=3.5, stop_dist=0.42
+        )
+        self.assertIsNotNone(res)
+        self.assertAlmostEqual(res, 0.28, places=2)
+
+    def test_side_clearance_identifies_more_open_side(self):
+        ranges = [3.0] * 360
+        ranges[45] = 0.45   # closer obstacle on left
+        ranges[315] = 1.60  # wider on right
+        left_c, right_c = compute_side_clearance(
+            ranges, angle_min=0.0, angle_inc=math.radians(1.0), range_min=0.12, range_max=3.5
+        )
+        self.assertAlmostEqual(left_c, 0.45, places=2)
+        self.assertAlmostEqual(right_c, 1.60, places=2)
+
+    def test_recovery_triggers_reverse_when_stuck_at_close_obstacle(self):
+        tracker = PathTracker(waypoint_tol=0.15, pose_timeout=0.5, final_tol=0.20, k_lin=1.1, max_ang=2.4)
+        tracker.set_path([(0.0, 0.0), (5.0, 0.0)])
+        safety = LocalSafetyController()
+        ranges = [3.0] * 360
+        ranges[0] = 0.26   # jammed close in front
+        ranges[40] = 0.40  # left tighter than right -> turn right (-1)
+        out = None
+        for step_i in range(25):  # 0.0 .. 1.20 s at 20 Hz
+            t = step_i * 0.05
+            cmd = tracker.step(0.0, 0.0, 0.0, 0.0, 0.72)
+            out = safety.apply(
+                cmd,
+                (0.0, 0.0),
+                0.72,
+                t,
+                ranges=ranges,
+                angle_min=0.0,
+                angle_inc=math.radians(1.0),
+                range_min=0.12,
+                range_max=3.5,
+            )
+            if out.recovery_active:
+                break
+        self.assertIsNotNone(out)
+        self.assertTrue(out.recovery_active)
+        self.assertLess(out.linear, 0.0)
+        self.assertLess(out.angular, 0.0)
+        self.assertTrue(out.request_replan)
+        self.assertEqual(out.event_reason, "local_deadlock_escape")
+
+    def test_in_place_pivot_does_not_trigger_false_recovery(self):
+        tracker = PathTracker(
+            waypoint_tol=0.15, pose_timeout=0.5, final_tol=0.20,
+            k_lin=1.1, max_ang=1.65, lookahead_m=0.55, smooth_turn=True, k_ang=1.65,
+        )
+        # Goal directly behind robot (+pi rad): robot pivots in place for 2.5 s
+        tracker.set_path([(0.0, 0.0), (-2.0, 0.0)])
+        safety = LocalSafetyController()
+        clear_scan = [3.0] * 360
+        yaw = 0.0
+        for step_i in range(50):  # 2.5 s at 20 Hz
+            t = step_i * 0.05
+            cmd = tracker.step(0.0, 0.0, yaw, 0.0, 0.72)
+            out = safety.apply(
+                cmd, (0.0, 0.0), 0.72, t,
+                ranges=clear_scan, angle_min=0.0, angle_inc=math.radians(1.0),
+                yaw=yaw,
+            )
+            self.assertFalse(out.recovery_active, f"False deadlock escape triggered while pivoting at t={t:.2f}s")
+            yaw = normalize(yaw + out.angular * 0.05)
+
+    def test_static_margin_2_filters_offset_lidar_rack_hits(self):
+        from dstar_lite import expand_lidar_hit
+        from grid_planner import Grid, OCCUPIED
+        # Create 20x20 grid with static rack cell at (10, 10)
+        data = [0] * (20 * 20)
+        data[10 * 20 + 10] = OCCUPIED
+        grid = Grid(data, 20, 20, 0.05)
+        # Hit 2 cells (0.10 m) away due to discretization + base_scan offset
+        cells, dropped = expand_lidar_hit(grid, 12, 10, None, filter_static=True, static_margin=2)
+        self.assertTrue(dropped)
+        self.assertEqual(cells, [])
 
 
 if __name__ == "__main__":

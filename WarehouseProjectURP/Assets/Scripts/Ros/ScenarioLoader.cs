@@ -52,19 +52,96 @@ public class ScenarioLoader : MonoBehaviour
 
     private void SpawnDefaultPatrollingHumanoid()
     {
-        humanoidWorkerObj = GameObject.Find("Warehouse_Humanoid_Worker");
-        if (humanoidWorkerObj == null)
+        Color vestOrange = new Color(1.0f, 0.38f, 0.0f);
+        Color vestLime = new Color(0.68f, 0.92f, 0.08f);
+        Color vestAmber = new Color(1.0f, 0.72f, 0.0f);
+        Color vestCyan = new Color(0.10f, 0.78f, 0.95f);
+
+        // Clean up any stale legacy extra workers (5..8)
+        for (int oldIdx = 5; oldIdx <= 8; oldIdx++)
         {
-            humanoidWorkerObj = new GameObject("Warehouse_Humanoid_Worker");
-            humanoidWorkerObj.transform.position = new Vector3(-7.5f, 0f, 2.0f);
-            var worker = humanoidWorkerObj.AddComponent<HumanoidWorker>();
-            worker.waypointA = new Vector3(-7.5f, 0f, 2.0f);
-            worker.waypointB = new Vector3(7.5f, 0f, 2.0f);
-            worker.speedMps = 0.6f;
-            worker.worldScale = 4.0f;
-            worker.isPatrolling = spawnHumanoidPatrol;
-            Debug.Log("[ScenarioLoader] High-Vis Humanoid Warehouse Worker spawned and patrolling aisle for A* vs D* Lite testing.");
+            GameObject stale = GameObject.Find($"Warehouse_Humanoid_Worker_{oldIdx}");
+            if (stale != null) Destroy(stale);
         }
+
+        // Orderly, verified rack-free & dock-free pedestrian walkways at calm speeds (0.28-0.34 m/s) with dwell pauses
+        // Lane 1: East Main Corridor (X = +6.25, safely midway between X=0 and X=+12.5 rack columns)
+        SpawnMultiWaypointWorker("Warehouse_Humanoid_Worker",
+            new[] { new Vector3(6.25f, 0f, -9.5f), new Vector3(6.25f, 0f, +9.5f) },
+            0.34f, 1.8f, false, vestOrange);
+
+        // Lane 2: West Main Corridor (X = -6.25, safely midway between X=-12.5 and X=0 rack columns)
+        SpawnMultiWaypointWorker("Warehouse_Humanoid_Worker_2",
+            new[] { new Vector3(-6.25f, 0f, +9.5f), new Vector3(-6.25f, 0f, -9.5f) },
+            0.32f, 1.8f, false, vestLime);
+
+        // Lane 3: Central Crosswalk Spine (Z = 0.0, 4.3 u clear of R02/R06/R10 & R11/R07/R04)
+        SpawnMultiWaypointWorker("Warehouse_Humanoid_Worker_3",
+            new[] { new Vector3(-16.0f, 0f, 0.0f), new Vector3(+16.0f, 0f, 0.0f) },
+            0.30f, 2.2f, false, vestAmber);
+
+        // Lane 4: North Staging Walkway (Z = +19.5, well clear of north racks at Z=+15.0)
+        SpawnMultiWaypointWorker("Warehouse_Humanoid_Worker_4",
+            new[] { new Vector3(-14.0f, 0f, +19.5f), new Vector3(+14.0f, 0f, +19.5f) },
+            0.28f, 2.0f, false, vestCyan);
+
+        CreatePedestrianWalkwayGuides();
+        humanoidWorkerObj = GameObject.Find("Warehouse_Humanoid_Worker");
+        Debug.Log("[ScenarioLoader] Spawned 4 orderly Humanoid Workers on verified rack-free walkways (0.28-0.34 m/s, full AMR yield).");
+    }
+
+    private void CreatePedestrianWalkwayGuides()
+    {
+        GameObject guides = GameObject.Find("Pedestrian_Walkway_Guides");
+        if (guides != null) return;
+        guides = new GameObject("Pedestrian_Walkway_Guides");
+        Shader sh = Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard");
+        Material mat = new Material(sh);
+        mat.color = new Color(0.95f, 0.78f, 0.12f);
+
+        (Vector3 center, Vector3 scale)[] lanes =
+        {
+            (new Vector3(+6.25f, 0.008f, 0f), new Vector3(0.08f, 0.006f, 19.0f)),
+            (new Vector3(-6.25f, 0.008f, 0f), new Vector3(0.08f, 0.006f, 19.0f)),
+            (new Vector3(0f, 0.008f, 0f),     new Vector3(32.0f, 0.006f, 0.08f)),
+            (new Vector3(0f, 0.008f, +19.5f), new Vector3(28.0f, 0.006f, 0.08f)),
+        };
+        for (int i = 0; i < lanes.Length; i++)
+        {
+            GameObject strip = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            strip.name = $"WalkwayLine_{i}";
+            strip.transform.SetParent(guides.transform, false);
+            strip.transform.position = lanes[i].center;
+            strip.transform.localScale = lanes[i].scale;
+            var col = strip.GetComponent<Collider>();
+            if (col != null) Destroy(col);
+            var rend = strip.GetComponent<Renderer>();
+            if (rend != null) rend.sharedMaterial = mat;
+        }
+    }
+
+    private HumanoidWorker SpawnMultiWaypointWorker(string name, Vector3[] route, float speedMps, float pauseSec, bool loop, Color vestTint)
+    {
+        GameObject obj = GameObject.Find(name);
+        if (obj == null)
+        {
+            obj = new GameObject(name);
+        }
+        obj.transform.position = route != null && route.Length > 0 ? route[0] : Vector3.zero;
+        var worker = obj.GetComponent<HumanoidWorker>() ?? obj.AddComponent<HumanoidWorker>();
+        worker.patrolRoute = route;
+        worker.loopRoute = loop;
+        worker.waypointPauseSec = pauseSec;
+        if (route != null && route.Length >= 2)
+        {
+            worker.waypointA = route[0];
+            worker.waypointB = route[route.Length - 1];
+        }
+        worker.speedMps = speedMps;
+        worker.worldScale = 4.0f;
+        worker.isPatrolling = spawnHumanoidPatrol;
+        worker.SetVestColor(vestTint);
+        return worker;
     }
 
     void Update()
@@ -125,9 +202,8 @@ public class ScenarioLoader : MonoBehaviour
         SetTagSafely(prePlacedDraggableObstacle, "Obstacle");
         prePlacedDraggableObstacle.isStatic = false; // NON-STATIC! Can be freely dragged by mouse!
 
-        // Position: height Y=1.5 with scale Y=3.0 so it reaches from floor (Y=0) up to 3m height!
-        // LiDAR at Y=0.49m will NEVER miss it!
-        prePlacedDraggableObstacle.transform.position = new Vector3(2.5f, 1.5f, 10.0f);
+        // Position in an open side staging bay away from central rack corners (user can drag freely into aisle)
+        prePlacedDraggableObstacle.transform.position = new Vector3(17.5f, 1.5f, 18.0f);
         prePlacedDraggableObstacle.transform.localScale = new Vector3(1.3f, 3.0f, 1.3f);
 
         var rb = prePlacedDraggableObstacle.GetComponent<Rigidbody>();
@@ -307,6 +383,65 @@ public class ScenarioLoader : MonoBehaviour
             // S-04: Crossing NPC worker moving across path at 0.5 m/s
             CreateCrossingNpc(new Vector3(-6f, 1f, 0f), new Vector3(6f, 1f, 0f), 0.5f, "S04_Worker");
         }
+        else if (scenarioId == "S-05")
+        {
+            // S-05: Structured multi-worker aisle traffic + staged pallets
+            Color cOrange = new Color(1.0f, 0.38f, 0.0f);
+            Color cLime = new Color(0.68f, 0.92f, 0.08f);
+            Color cCyan = new Color(0.10f, 0.78f, 0.95f);
+            CreateRouteNpc("S05_Worker_Cross1", new[] { new Vector3(-8f, 0f, 0f), new Vector3(8f, 0f, 0f) }, 0.34f, 1.4f, false, cOrange);
+            CreateRouteNpc("S05_Worker_Cross2", new[] { new Vector3(8f, 0f, +10f), new Vector3(-8f, 0f, +10f) }, 0.32f, 1.4f, false, cLime);
+            CreateRouteNpc("S05_Worker_Aisle", new[] { new Vector3(6.25f, 0f, -10f), new Vector3(6.25f, 0f, +10f) }, 0.36f, 1.5f, false, cCyan);
+            CreateRouteNpc("S05_Worker_Loop", new[] { new Vector3(-6.25f, 0f, +10f), new Vector3(-6.25f, 0f, -10f) }, 0.34f, 1.5f, false, cOrange);
+            CreateObstacleBox(new Vector3(-3.8f, 1f, 0f), new Vector3(1.6f, 2f, 2.2f), "S05_StagedPallet_W");
+            CreateObstacleBox(new Vector3(4.2f, 1f, 6f), new Vector3(1.8f, 2f, 1.8f), "S05_StagedPallet_E");
+        }
+        else if (scenarioId == "S-06")
+        {
+            // S-06: Busy shift on valid rack-free pedestrian lanes with controlled speeds & AMR yielding
+            Color cOrange = new Color(1.0f, 0.38f, 0.0f);
+            Color cLime = new Color(0.68f, 0.92f, 0.08f);
+            Color cAmber = new Color(1.0f, 0.72f, 0.0f);
+            Color cCyan = new Color(0.10f, 0.78f, 0.95f);
+
+            for (int k = -1; k <= 1; k++)
+            {
+                CreateObstacleBox(new Vector3(k * 1.8f, 1f, 3.2f), new Vector3(1.8f, 2f, 1.6f), $"S06_GateBlock_{k}");
+            }
+            CreateObstacleBox(new Vector3(-6.2f, 1f, -5.0f), new Vector3(1.5f, 2f, 2.0f), "S06_Cart_SW");
+            CreateObstacleBox(new Vector3(6.5f, 1f, -4.0f), new Vector3(1.5f, 2f, 2.0f), "S06_Cart_SE");
+
+            CreateRouteNpc("S06_W1", new[] { new Vector3(-16f, 0f, 0f), new Vector3(16f, 0f, 0f) }, 0.36f, 1.5f, false, cOrange);
+            CreateRouteNpc("S06_W2", new[] { new Vector3(16f, 0f, +10f), new Vector3(-16f, 0f, +10f) }, 0.38f, 1.4f, false, cLime);
+            CreateRouteNpc("S06_W3", new[] { new Vector3(6.25f, 0f, -14f), new Vector3(6.25f, 0f, 14f) }, 0.40f, 1.5f, false, cCyan);
+            CreateRouteNpc("S06_W4", new[] { new Vector3(-6.25f, 0f, 14f), new Vector3(-6.25f, 0f, -14f) }, 0.36f, 1.6f, false, cAmber);
+            CreateRouteNpc("S06_W5", new[] { new Vector3(-6.25f, 0f, -9f), new Vector3(6.25f, 0f, -9f), new Vector3(6.25f, 0f, 9.5f), new Vector3(-6.25f, 0f, 9.5f) }, 0.40f, 1.2f, true, cOrange);
+            CreateRouteNpc("S06_W6", new[] { new Vector3(6.25f, 0f, 9.5f), new Vector3(-6.25f, 0f, 9.5f), new Vector3(-6.25f, 0f, -9.5f), new Vector3(6.25f, 0f, -9.5f) }, 0.38f, 1.2f, true, cLime);
+            CreateRouteNpc("S06_W7", new[] { new Vector3(-18.5f, 0f, -12f), new Vector3(-18.5f, 0f, 12f) }, 0.34f, 1.8f, false, cAmber);
+            CreateRouteNpc("S06_W8", new[] { new Vector3(+18.5f, 0f, 12f), new Vector3(+18.5f, 0f, -12f) }, 0.34f, 1.8f, false, cCyan);
+        }
+    }
+
+    private GameObject CreateRouteNpc(string name, Vector3[] route, float speed, float pauseSec, bool loop, Color vestTint)
+    {
+        GameObject npc = GameObject.Find(name) ?? new GameObject(name);
+        SetTagSafely(npc, "NPC");
+        npc.isStatic = false;
+        if (scenarioObstacleContainer != null) npc.transform.SetParent(scenarioObstacleContainer.transform);
+        var worker = npc.GetComponent<HumanoidWorker>() ?? npc.AddComponent<HumanoidWorker>();
+        worker.patrolRoute = route;
+        worker.loopRoute = loop;
+        worker.waypointPauseSec = pauseSec;
+        if (route != null && route.Length >= 2)
+        {
+            worker.waypointA = route[0];
+            worker.waypointB = route[route.Length - 1];
+        }
+        worker.speedMps = speed;
+        worker.worldScale = 4.0f;
+        worker.isPatrolling = true;
+        worker.SetVestColor(vestTint);
+        return npc;
     }
 
     private GameObject CreateCrossingNpc(Vector3 waypointA, Vector3 waypointB, float speed, string name)

@@ -1,0 +1,21 @@
+{
+    "name": "Warehouse.Layout.Editor",
+    "references": [
+        "Warehouse.Layout",
+        "Warehouse.Physics",
+        "Warehouse.Physics.Editor",
+        "Warehouse.Robot",
+        "Warehouse.Ros"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { TelemetryState, CARGO_BOX_CATALOG } from '@/lib/rosBridge';
+import { TelemetryState, CARGO_BOX_CATALOG, PLANNER_CATALOG } from '@/lib/rosBridge';
 import { ZoomIn, ZoomOut, RotateCcw, Crosshair } from 'lucide-react';
 
 interface LandmarkPoint {
@@ -30,23 +30,23 @@ export const WarehouseMapCanvas: React.FC<WarehouseMapCanvasProps> = ({
   const [dragStart, setDragStart] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [hoverCoord, setHoverCoord] = useState<{ wx: number; wy: number } | null>(null);
 
-  // Exact 12 Shelving Racks matching Unity warehouse coordinates (Robot Metres)
+  // Exact 12 Open-Front Cantilever Shelving Racks (Zero-Yaw, 0.35m ROS-X depth x 1.62m ROS-Y length)
   const racks = [
-    // Column 1 (Unity X = -12.50m -> ROS Y = +3.13m)
-    { id: 'R01', x: 3.75, y: 3.13, w: 1.2, h: 0.8 },
-    { id: 'R02', x: 1.25, y: 3.13, w: 1.2, h: 0.8 },
-    { id: 'R11', x: -1.25, y: 3.13, w: 1.2, h: 0.8 },
-    { id: 'R12', x: -3.75, y: 3.13, w: 1.2, h: 0.8 },
-    // Column 2 (Unity X = 0.00m -> ROS Y = 0.00m)
-    { id: 'R05', x: 3.75, y: 0.00, w: 1.2, h: 0.8 },
-    { id: 'R06', x: 1.25, y: 0.00, w: 1.2, h: 0.8 },
-    { id: 'R07', x: -1.25, y: 0.00, w: 1.2, h: 0.8 },
-    { id: 'R08', x: -3.75, y: 0.00, w: 1.2, h: 0.8 },
-    // Column 3 (Unity X = +12.50m -> ROS Y = -3.13m)
-    { id: 'R09', x: 3.75, y: -3.13, w: 1.2, h: 0.8 },
-    { id: 'R10', x: 1.25, y: -3.13, w: 1.2, h: 0.8 },
-    { id: 'R04', x: -1.25, y: -3.13, w: 1.2, h: 0.8 },
-    { id: 'R03', x: -3.75, y: -3.13, w: 1.2, h: 0.8 } // Target Shelf
+    // Column 1 (Unity X = -12.50 -> ROS Y = +3.125m)
+    { id: 'R01', x:  3.75, y:  3.125, w: 0.35, h: 1.62 },
+    { id: 'R02', x:  1.25, y:  3.125, w: 0.35, h: 1.62 },
+    { id: 'R11', x: -1.25, y:  3.125, w: 0.35, h: 1.62 },
+    { id: 'R12', x: -3.75, y:  3.125, w: 0.35, h: 1.62 },
+    // Column 2 (Unity X = 0.00 -> ROS Y = 0.00m)
+    { id: 'R05', x:  3.75, y:  0.000, w: 0.35, h: 1.62 },
+    { id: 'R06', x:  1.25, y:  0.000, w: 0.35, h: 1.62 },
+    { id: 'R07', x: -1.25, y:  0.000, w: 0.35, h: 1.62 },
+    { id: 'R08', x: -3.75, y:  0.000, w: 0.35, h: 1.62 },
+    // Column 3 (Unity X = +12.50 -> ROS Y = -3.125m)
+    { id: 'R09', x:  3.75, y: -3.125, w: 0.35, h: 1.62 },
+    { id: 'R10', x:  1.25, y: -3.125, w: 0.35, h: 1.62 },
+    { id: 'R04', x: -1.25, y: -3.125, w: 0.35, h: 1.62 },
+    { id: 'R03', x: -3.75, y: -3.125, w: 0.35, h: 1.62 } // Target Shelf
   ];
 
   // Convert World coordinates (m) to Canvas pixels
@@ -250,12 +250,13 @@ export const WarehouseMapCanvas: React.FC<WarehouseMapCanvasProps> = ({
       ctx.textAlign = 'center';
       ctx.fillText(`🎯 TRẢ: ${dropPoint.label}`, dropP.cx, dropP.cy - 18);
 
-      // 8. Draw Planned A* Path (Glowing Cyan Line)
+      // 8. Draw Planned Path colored by active navigation algorithm
+      const activeMeta = PLANNER_CATALOG.find((p) => p.id === telemetry.activePlanner) || PLANNER_CATALOG[3];
       if (telemetry.path && telemetry.path.length > 1) {
         ctx.beginPath();
-        ctx.strokeStyle = '#06b6d4';
+        ctx.strokeStyle = activeMeta.color;
         ctx.lineWidth = 3;
-        ctx.shadowColor = '#06b6d4';
+        ctx.shadowColor = activeMeta.color;
         ctx.shadowBlur = 10;
         const first = worldToCanvas(telemetry.path[0].x, telemetry.path[0].y, width, height);
         ctx.moveTo(first.cx, first.cy);
@@ -270,7 +271,7 @@ export const WarehouseMapCanvas: React.FC<WarehouseMapCanvasProps> = ({
           const wp = worldToCanvas(pt.x, pt.y, width, height);
           ctx.beginPath();
           ctx.arc(wp.cx, wp.cy, 3, 0, 2 * Math.PI);
-          ctx.fillStyle = '#22d3ee';
+          ctx.fillStyle = activeMeta.color;
           ctx.fill();
         });
       }
@@ -418,6 +419,13 @@ export const WarehouseMapCanvas: React.FC<WarehouseMapCanvasProps> = ({
           </span>
           <span className="text-slate-600">|</span>
           <span className="text-slate-400">Tỉ lệ: {zoom.toFixed(1)} px/m</span>
+          <span className="text-slate-600">|</span>
+          <span
+            className="font-bold flex items-center gap-1"
+            style={{ color: (PLANNER_CATALOG.find((p) => p.id === telemetry.activePlanner) || PLANNER_CATALOG[3]).color }}
+          >
+            {(PLANNER_CATALOG.find((p) => p.id === telemetry.activePlanner) || PLANNER_CATALOG[3]).label}
+          </span>
         </div>
 
         {/* Zoom & Reset Controls */}
@@ -464,8 +472,13 @@ export const WarehouseMapCanvas: React.FC<WarehouseMapCanvasProps> = ({
             <span className="text-slate-200">Robot AMR</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <span className="w-3 h-1 bg-cyan-400 rounded"></span>
-            <span className="text-slate-200">Đường A*</span>
+            <span
+              className="w-3 h-1 rounded"
+              style={{ backgroundColor: (PLANNER_CATALOG.find((p) => p.id === telemetry.activePlanner) || PLANNER_CATALOG[3]).color }}
+            ></span>
+            <span className="text-slate-200">
+              Đường {(PLANNER_CATALOG.find((p) => p.id === telemetry.activePlanner) || PLANNER_CATALOG[3]).shortLabel}
+            </span>
           </div>
           <div className="flex items-center gap-1.5">
             <span className="w-3 h-3 rounded-full bg-amber-500/30 border border-amber-500 flex items-center justify-center text-[9px] text-amber-300 font-bold">P</span>

@@ -5,7 +5,8 @@
         "UnityEditor.TestRunner",
         "Warehouse.Robot",
         "Warehouse.Ros",
-        "Warehouse.Physics"
+        "Warehouse.Physics",
+        "Warehouse.Layout"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],

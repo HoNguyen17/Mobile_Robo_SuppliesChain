@@ -1092,8 +1092,8 @@ class NodeSmokeTest(unittest.TestCase):
     def test_wiring(self):
         with fake_rospy_context({}, "dp_wiring_test") as (mod, fake_rospy):
             node = mod.DStarPlanner()
-            expected_subs = {"/map", "/robot/pose", "/scan", "/move_base_simple/goal", "/nav/replan"}
-            expected_pubs = {"/planned_path", "/costmap", "/nav/leg_result"}
+            expected_subs = {"/map", "/robot/pose", "/scan", "/move_base_simple/goal", "/nav/cancel", "/nav/replan", "/nav/set_planner"}
+            expected_pubs = {"/planned_path", "/costmap", "/nav/leg_result", "/nav/active_planner"}
             self.assertEqual(set(fake_rospy.subscribers.keys()), expected_subs)
             self.assertEqual(set(fake_rospy.publishers.keys()), expected_pubs)
 
@@ -1350,6 +1350,19 @@ class NodeSmokeTest(unittest.TestCase):
         self.assertEqual(pr_b, pr_a)
         self.assertLess(pr_b, 0.40)
         self.assertEqual(cr_b, 0.38)
+
+    def test_clear_ray_dynamic_cells_erases_npc_ghost_trail(self):
+        from dstar_lite import clear_ray_dynamic_cells
+        from grid_planner import Grid
+        grid = Grid([0] * (40 * 40), 40, 40, 0.05, 0.0, 0.0)
+        # Dynamic obstacle cells previously stamped at (10, 0) and (20, 0) along +X ray
+        obs = {(10, 0): 1.0, (20, 0): 1.0, (30, 0): 1.0}
+        # Current LiDAR ray passes freely past (10, 0) and hits (30, 0) at r = 1.525m
+        removed = clear_ray_dynamic_cells(obs, grid, 0.025, 0.025, 1.0, 0.0, 1.525, {(30, 0)})
+        self.assertGreaterEqual(removed, 2)
+        self.assertNotIn((10, 0), obs)
+        self.assertNotIn((20, 0), obs)
+        self.assertIn((30, 0), obs)
 
 
 if __name__ == "__main__":

@@ -9,8 +9,8 @@
 -->
 <launch>
   <arg name="snap_distance"    default="2.0"  doc="How far a blocked start or goal may be moved to a free cell (m)"/>
-  <arg name="max_lin"          default="0.26" doc="Speed limit (m/s): the Waffle Pi's top speed"/>
-  <arg name="inflation_radius" default="0.35" doc="The robot centre stays this far from every obstacle (m). The footprint reaches 0.257 m"/>
+  <arg name="max_lin"          default="0.72" doc="Speed limit (m/s): industrial AMR Waffle-MM cruise speed"/>
+  <arg name="inflation_radius" default="0.38" doc="The robot centre stays this far from every obstacle (m) for safe corner swing"/>
   <arg name="print_map"        default="false" doc="Draw each plan as text in the log (only for small maps)"/>
 
   <param name="/use_sim_time" value="true"/>

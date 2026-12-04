@@ -64,6 +64,7 @@ def expand_lidar_hit(
     cj: int,
     depth_cell: Optional[Tuple[int, int]],
     filter_static: bool,
+    static_margin: int = 1,
 ) -> Tuple[List[Tuple[int, int]], bool]:
     """Expand a lidar hit into dilation (3x3) and extrusion cells, optionally filtering static hits.
 
@@ -72,7 +73,8 @@ def expand_lidar_hit(
         ci: Grid cell x-index of the lidar hit.
         cj: Grid cell y-index of the lidar hit.
         depth_cell: Optional (di, dj) cell extruded into obstacle volume.
-        filter_static: If True, drop the hit if any cell in the in-bounds 3x3 neighbourhood is occupied.
+        filter_static: If True, drop the hit if any cell in the in-bounds static_margin neighbourhood is occupied.
+        static_margin: Half-width in grid cells to check around static map obstacles (default 1 -> 3x3).
 
     Returns:
         (cells_to_add, dropped): list of cells to add to dynamic overlay, and boolean dropped flag.
@@ -82,8 +84,9 @@ def expand_lidar_hit(
         return ([], False)
 
     if filter_static:
-        for di in (-1, 0, 1):
-            for dj in (-1, 0, 1):
+        m = max(1, int(static_margin))
+        for di in range(-m, m + 1):
+            for dj in range(-m, m + 1):
                 ni, nj = ci + di, cj + dj
                 if 0 <= ni < w and 0 <= nj < h:
                     if grid.data[nj * w + ni] != 0:
@@ -102,6 +105,71 @@ def expand_lidar_hit(
             cells.append((di_depth, dj_depth))
 
     return (cells, False)
+
+
+def clear_ray_dynamic_cells(
+    obstacle_cells: Dict[Tuple[int, int], float],
+    grid: Grid,
+    robot_x: float,
+    robot_y: float,
+    cos_a: float,
+    sin_a: float,
+    ray_dist: float,
+    protected_cells: Set[Tuple[int, int]],
+    clear_margin_m: float = 0.22,
+) -> int:
+    """Erase stale dynamic obstacle cells along a LiDAR beam known to be free space.
+
+    Walks from robot center out to (ray_dist - clear_margin_m) so any moving NPC
+    that walked out of a cell leaves clean free space immediately instead of leaving
+    a 6-second ghost wall behind it.
+    """
+    clear_len = ray_dist - clear_margin_m
+    if clear_len <= 0.10 or not obstacle_cells:
+        return 0
+    step_m = max(grid.res * 0.85, 0.04)
+    n_steps = int(clear_len / step_m)
+    ox, oy, res = grid.ox, grid.oy, grid.res
+    w, h = grid.width, grid.height
+    removed = 0
+    for s in range(1, n_steps + 1):
+        d = s * step_m
+        fx = robot_x + d * cos_a
+        fy = robot_y + d * sin_a
+        fi = int(math.floor((fx - ox) / res))
+        fj = int(math.floor((fy - oy) / res))
+        if 0 <= fi < w and 0 <= fj < h:
+            cell = (fi, fj)
+            if cell in obstacle_cells and cell not in protected_cells:
+                del obstacle_cells[cell]
+                removed += 1
+    return removed
+
+
+def clear_local_dynamic_cells(
+    obstacle_cells: Dict[Tuple[int, int], float],
+    grid: Grid,
+    robot_x: float,
+    robot_y: float,
+    clear_radius: float = 0.50,
+) -> int:
+    """Prune stale dynamic obstacle cells inside the robot's immediate footprint radius.
+
+    Used during /nav/replan recovery so ghost LiDAR artifacts overlapping the robot
+    after a tight corner scrape cannot freeze replanning in place.
+    """
+    if not obstacle_cells or clear_radius <= 0.0:
+        return 0
+    r2 = clear_radius * clear_radius
+    to_remove = []
+    for ci, cj in obstacle_cells.keys():
+        cx = grid.ox + (ci + 0.5) * grid.res
+        cy = grid.oy + (cj + 0.5) * grid.res
+        if (cx - robot_x) ** 2 + (cy - robot_y) ** 2 <= r2:
+            to_remove.append((ci, cj))
+    for cell in to_remove:
+        del obstacle_cells[cell]
+    return len(to_remove)
 
 
 def path_near_points(

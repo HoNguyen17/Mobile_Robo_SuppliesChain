@@ -9,7 +9,7 @@ import json
 import time
 import glob
 import logging
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Dict, Any
 from dataclasses import asdict
 
 from warehouse_mission.models import (
@@ -17,11 +17,27 @@ from warehouse_mission.models import (
     Pose2D,
     RunSummary,
     CATEGORY_STANDARD,
+    CATEGORY_HEAVY,
+    ALLOWED_CATEGORIES,
 )
 
 logger = logging.getLogger(__name__)
 
 FALLBACK_BUFFER_DIR = os.path.expanduser("~/.warehouse/pending")
+_SLOTS_JSON_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "config", "warehouse_slots.json")
+)
+
+
+def load_warehouse_slots(json_path: Optional[str] = None) -> Dict[str, Any]:
+    """Load the canonical 144-slot warehouse manifest exported by Unity."""
+    path = json_path or _SLOTS_JSON_PATH
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        logger.warning("Failed to load warehouse_slots.json from %s: %s", path, e)
+        return {"slots": []}
 
 
 class TaskManager:
@@ -45,6 +61,42 @@ class TaskManager:
 
         os.makedirs(self.buffer_dir, exist_ok=True)
         self._db_conn = None
+        manifest = load_warehouse_slots()
+        self._slots_by_id = {int(s["box_id"]): s for s in manifest.get("slots", [])}
+        self._slots_by_code = {str(s["slot_id"]).upper(): s for s in manifest.get("slots", [])}
+
+    def get_slot_by_id(self, box_id: int) -> Optional[Dict[str, Any]]:
+        return self._slots_by_id.get(int(box_id))
+
+    def get_slot_by_code(self, slot_id: str) -> Optional[Dict[str, Any]]:
+        if not slot_id:
+            return None
+        return self._slots_by_code.get(str(slot_id).strip().upper())
+
+    def _get_default_task(self, scenario_id: str = "S-00") -> Task:
+        """Canonical default task from warehouse_slots.json (Box 3 at R03-L1-P1 -> HomePoint)."""
+        slot3 = self.get_slot_by_id(3)
+        if slot3:
+            dock = slot3["dock_pose_ros"]
+            cat = slot3.get("category", CATEGORY_HEAVY)
+            if cat not in ALLOWED_CATEGORIES:
+                cat = CATEGORY_STANDARD
+            return Task(
+                task_id=1,
+                item_id=3,
+                category=cat,
+                shelf_pose=Pose2D(x=float(dock["x"]), y=float(dock["y"]), theta=float(dock["theta"])),
+                dropoff_pose=Pose2D(x=6.32, y=5.87, theta=0.0),
+                scenario_id=scenario_id,
+            )
+        return Task(
+            task_id=1,
+            item_id=3,
+            category=CATEGORY_HEAVY,
+            shelf_pose=Pose2D(x=-2.80, y=-3.125, theta=3.141593),
+            dropoff_pose=Pose2D(x=6.32, y=5.87, theta=0.0),
+            scenario_id=scenario_id,
+        )
 
     def _get_db_connection(self):
         """Attempt to establish a MySQL connection using pymysql or mysql.connector."""
@@ -62,16 +114,6 @@ class TaskManager:
         except Exception:
             return None
 
-    def _get_default_task(self, scenario_id: str = "S-00") -> Task:
-        """Bundled default task per architecture.md §11 (target shelf R03 dock waypoint to HomePoint)."""
-        return Task(
-            task_id=1,
-            item_id=3,
-            category=CATEGORY_STANDARD,
-            shelf_pose=Pose2D(x=-3.75, y=-2.08, theta=-1.57),
-            dropoff_pose=Pose2D(x=6.32, y=5.87, theta=0.0),
-            scenario_id=scenario_id,
-        )
 
     def get_next_task(self, scenario_id: str = "S-00") -> Tuple[Task, bool]:
         """Fetch next pending task.

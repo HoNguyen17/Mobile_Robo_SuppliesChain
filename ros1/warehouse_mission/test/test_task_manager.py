@@ -15,14 +15,24 @@ class TestTaskManager(unittest.TestCase):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
 
     def test_fallback_task_retrieval(self):
-        # Database is not reachable, should return fallback default task
+        # Database is not reachable, should return canonical fallback default task (R03-L1-P1)
         task, from_fallback = self.mgr.get_next_task(scenario_id="S-00")
         self.assertTrue(from_fallback)
         self.assertEqual(task.task_id, 1)
-        self.assertEqual(task.shelf_pose.x, -3.75)
-        self.assertEqual(task.shelf_pose.y, -2.56)
-        self.assertEqual(task.dropoff_pose.x, 6.32)
-        self.assertEqual(task.dropoff_pose.y, 5.87)
+        self.assertEqual(task.item_id, 3)
+        self.assertAlmostEqual(task.shelf_pose.x, -2.80, places=3)
+        self.assertAlmostEqual(task.shelf_pose.y, -3.125, places=3)
+        self.assertAlmostEqual(task.dropoff_pose.x, 6.32, places=3)
+        self.assertAlmostEqual(task.dropoff_pose.y, 5.87, places=3)
+
+    def test_canonical_144_slots_loaded(self):
+        s_corner = self.mgr.get_slot_by_code("R09-L3-P0")
+        self.assertIsNotNone(s_corner)
+        self.assertEqual(s_corner["box_id"], 9)
+        self.assertEqual(s_corner["mass_kg"], 5.0)
+        s_mid = self.mgr.get_slot_by_id(3)
+        self.assertIsNotNone(s_mid)
+        self.assertEqual(s_mid["slot_id"], "R03-L1-P1")
 
     def test_fallback_buffered_reporting(self):
         summary = RunSummary(

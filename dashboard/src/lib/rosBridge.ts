@@ -23,6 +23,117 @@ export interface PathPoint {
   y: number;
 }
 
+export type PlannerAlgorithmId =
+  | 'dstar_dwa'
+  | 'dstar_lite'
+  | 'neural_astar'
+  | 'astar'
+  | 'dijkstra'
+  | 'gbfs'
+  | 'rrt_star'
+  | 'deep_rl';
+
+export interface PlannerCatalogEntry {
+  id: PlannerAlgorithmId;
+  label: string;
+  shortLabel: string;
+  benchmarkKey: string;
+  category: 'Incremental' | 'Classic Graph' | 'Sampling' | 'ML / RL';
+  color: string;
+  description: string;
+}
+
+export const PLANNER_CATALOG: PlannerCatalogEntry[] = [
+  {
+    id: 'dstar_dwa',
+    label: 'D* Lite + DWA',
+    shortLabel: 'D*+DWA',
+    benchmarkKey: 'D* Lite + DWA',
+    category: 'Incremental',
+    color: '#38bdf8',
+    description: 'Incremental replanning + local Dynamic Window arc control'
+  },
+  {
+    id: 'dstar_lite',
+    label: 'D* Lite',
+    shortLabel: 'D* Lite',
+    benchmarkKey: 'D* Lite',
+    category: 'Incremental',
+    color: '#0ea5e9',
+    description: 'Incremental heuristic repair on /scan changes + Pure Pursuit'
+  },
+  {
+    id: 'neural_astar',
+    label: 'Neural A*',
+    shortLabel: 'Neural A*',
+    benchmarkKey: 'Neural A*',
+    category: 'ML / RL',
+    color: '#10b981',
+    description: 'Clearance-potential risk guidance nudging away from racks/NPCs'
+  },
+  {
+    id: 'astar',
+    label: 'A* (Adaptive)',
+    shortLabel: 'A*',
+    benchmarkKey: 'A*',
+    category: 'Classic Graph',
+    color: '#f59e0b',
+    description: 'Standard Octile A* with multi-stage adaptive inflation (0.40->0.28m)'
+  },
+  {
+    id: 'dijkstra',
+    label: 'Dijkstra',
+    shortLabel: 'Dijkstra',
+    benchmarkKey: 'Dijkstra',
+    category: 'Classic Graph',
+    color: '#d946ef',
+    description: 'Uninformed wavefront optimal baseline (higher node expansion)'
+  },
+  {
+    id: 'gbfs',
+    label: 'Greedy Best-First',
+    shortLabel: 'GBFS',
+    benchmarkKey: 'GBFS',
+    category: 'Classic Graph',
+    color: '#f97316',
+    description: 'Fast heuristic greedy search with suboptimal detours'
+  },
+  {
+    id: 'rrt_star',
+    label: 'RRT*',
+    shortLabel: 'RRT*',
+    benchmarkKey: 'RRT*',
+    category: 'Sampling',
+    color: '#94a3b8',
+    description: 'Informed continuous-space sampling + rewiring'
+  },
+  {
+    id: 'deep_rl',
+    label: 'Deep RL (ES-MLP)',
+    shortLabel: 'Deep RL',
+    benchmarkKey: 'Deep RL',
+    category: 'ML / RL',
+    color: '#a855f7',
+    description: '27->20->12->2 neural policy trained via OpenAI Evolution Strategies'
+  }
+];
+
+export interface ManipulatorTelemetry {
+  phase: string;
+  ikResidualMm: number;
+  tcpErrorMm: number;
+  gripSafetyFactor: number;
+  maxDriftMm: number;
+  placementErrorCm: number;
+  subCmOk: boolean;
+  settleDurationSec: number;
+  settledSpeedMps: number;
+  minSdfClearanceCm: number;
+  zmpMarginPct: number;
+  dualPadContact: boolean;
+  settledTiltDeg: number;
+}
+
 export interface OccupancyGridData {
   width: number;
   height: number;
@@ -37,33 +148,33 @@ export interface CargoBoxItem {
   code: string;
   sku: string;
   name: string;
-  category: 'Standard' | 'Fragile' | 'Hazardous';
+  category: 'Standard' | 'Fragile' | 'Heavy' | 'Hazardous';
   weightKg: number;
   rackId: string;
   slot: string;
-  coord: { x: number; y: number }; // Shelf pallet location where the box rests
-  dockCoord: { x: number; y: number; theta: number }; // Navigable standoff point in open aisle facing rack
+  level: number;
+  bay: number;
+  populatedDefault: boolean;
+  coord: { x: number; y: number }; // Shelf box center in ROS map coords
+  dockCoord: { x: number; y: number; theta: number }; // Canonical open-face standoff in aisle
+  openFaceNormalRos: { x: number; y: number };
   status: 'OnShelf' | 'Carried' | 'Delivered';
 }
 
 export const CARGO_BOX_CATALOG: CargoBoxItem[] = [
-  // Column 1 (Racks R01, R02, R11, R12 at Unity X=-12.50 -> ROS Y=3.13. Shelf pallets at ROS Y=2.98. Safe aisle standoff at ROS Y=2.08, theta=+1.57 rad / +90°)
-  { id: 1, code: 'B-0001', sku: 'ELEC-901', name: 'Vi Mạch Điều Khiển', category: 'Standard', weightKg: 12.5, rackId: 'R01', slot: 'R01-L0-P0', coord: { x: 3.75, y: 2.98 }, dockCoord: { x: 3.75, y: 2.08, theta: 1.57 }, status: 'OnShelf' },
-  { id: 2, code: 'B-0002', sku: 'GLSS-442', name: 'Kính Cảm Ứng Quang Học', category: 'Fragile', weightKg: 5.0, rackId: 'R02', slot: 'R02-L1-P1', coord: { x: 1.25, y: 2.98 }, dockCoord: { x: 1.25, y: 2.08, theta: 1.57 }, status: 'OnShelf' },
-  { id: 11, code: 'B-0011', sku: 'LENS-303', name: 'Cụm Kính Stereo Camera', category: 'Fragile', weightKg: 3.8, rackId: 'R11', slot: 'R11-L2-P2', coord: { x: -1.25, y: 2.98 }, dockCoord: { x: -1.25, y: 2.08, theta: 1.57 }, status: 'OnShelf' },
-  { id: 12, code: 'B-0012', sku: 'POWR-990', name: 'Biến Áp Công Nghiệp', category: 'Hazardous', weightKg: 28.0, rackId: 'R12', slot: 'R12-L1-P1', coord: { x: -3.75, y: 2.98 }, dockCoord: { x: -3.75, y: 2.08, theta: 1.57 }, status: 'OnShelf' },
-
-  // Column 2 (Racks R05, R06, R07, R08 at Unity X=0.00 -> ROS Y=0.00. Shelf pallets at ROS Y=-0.15. Safe aisle standoff at ROS Y=-1.05, theta=+1.57 rad / +90°)
-  { id: 5, code: 'B-0005', sku: 'CHEM-712', name: 'Hóa Chất Chống Ẩm', category: 'Hazardous', weightKg: 15.0, rackId: 'R05', slot: 'R05-L1-P0', coord: { x: 3.75, y: -0.15 }, dockCoord: { x: 3.75, y: -1.05, theta: 1.57 }, status: 'OnShelf' },
-  { id: 6, code: 'B-0006', sku: 'SENS-205', name: 'Cảm Biến LiDAR 2D', category: 'Fragile', weightKg: 4.2, rackId: 'R06', slot: 'R06-L2-P1', coord: { x: 1.25, y: -0.15 }, dockCoord: { x: 1.25, y: -1.05, theta: 1.57 }, status: 'OnShelf' },
-  { id: 7, code: 'B-0007', sku: 'CHIP-881', name: 'Vi Xử Lý Jetson Xavier', category: 'Fragile', weightKg: 6.0, rackId: 'R07', slot: 'R07-L1-P2', coord: { x: -1.25, y: -0.15 }, dockCoord: { x: -1.25, y: -1.05, theta: 1.57 }, status: 'OnShelf' },
-  { id: 8, code: 'B-0008', sku: 'TOOL-504', name: 'Bộ Hiệu Chuẩn Laser', category: 'Standard', weightKg: 14.0, rackId: 'R08', slot: 'R08-L0-P1', coord: { x: -3.75, y: -0.15 }, dockCoord: { x: -3.75, y: -1.05, theta: 1.57 }, status: 'OnShelf' },
-
-  // Column 3 (Racks R09, R10, R04, R03 at Unity X=12.50 -> ROS Y=-3.13. Shelf pallets at ROS Y=-2.98. Safe aisle standoff at ROS Y=-2.08, theta=-1.57 rad / -90°)
-  { id: 9, code: 'B-0009', sku: 'ROBO-619', name: 'Khớp Robot 4-DOF', category: 'Standard', weightKg: 11.5, rackId: 'R09', slot: 'R09-L3-P0', coord: { x: 3.75, y: -2.98 }, dockCoord: { x: 3.75, y: -2.08, theta: -1.57 }, status: 'OnShelf' },
-  { id: 10, code: 'B-0010', sku: 'CABL-112', name: 'Cuộn Cáp Robot Chịu Uốn', category: 'Standard', weightKg: 16.5, rackId: 'R10', slot: 'R10-L0-P0', coord: { x: 1.25, y: -2.98 }, dockCoord: { x: 1.25, y: -2.08, theta: -1.57 }, status: 'OnShelf' },
-  { id: 4, code: 'B-0004', sku: 'MECH-330', name: 'Cụm Bánh Răng Cơ Khí', category: 'Standard', weightKg: 18.0, rackId: 'R04', slot: 'R04-L0-P2', coord: { x: -1.25, y: -2.98 }, dockCoord: { x: -1.25, y: -2.08, theta: -1.57 }, status: 'OnShelf' },
-  { id: 3, code: 'B-0003', sku: 'BATT-108', name: 'Khối Pin Lithium LiFePO4', category: 'Hazardous', weightKg: 24.0, rackId: 'R03', slot: 'R03-L2-P0', coord: { x: -3.75, y: -2.98 }, dockCoord: { x: -3.75, y: -2.08, theta: -1.57 }, status: 'OnShelf' },
+  // Canonical Zero-Yaw Open-Front Cantilever Racks (12 primary boxes across L0..L3 & P0..P2)
+  { id: 1,  code: 'B-0001', sku: 'ELEC-901', name: 'Vi Mạch Điều Khiển',      category: 'Fragile',  weightKg: 5.0,  rackId: 'R01', slot: 'R01-L0-P0', level: 0, bay: 0, populatedDefault: true, coord: { x:  3.75, y:  3.665 }, dockCoord: { x:  2.80, y:  3.665, theta: 0.0 },      openFaceNormalRos: { x: -1, y: 0 }, status: 'OnShelf' },
+  { id: 2,  code: 'B-0002', sku: 'GLSS-442', name: 'Kính Cảm Ứng Quang Học',   category: 'Standard', weightKg: 15.0, rackId: 'R02', slot: 'R02-L1-P2', level: 1, bay: 2, populatedDefault: true, coord: { x:  1.25, y:  2.585 }, dockCoord: { x:  0.30, y:  2.585, theta: 0.0 },      openFaceNormalRos: { x: -1, y: 0 }, status: 'OnShelf' },
+  { id: 3,  code: 'B-0003', sku: 'BATT-108', name: 'Khối Pin Lithium LiFePO4', category: 'Heavy',    weightKg: 30.0, rackId: 'R03', slot: 'R03-L1-P1', level: 1, bay: 1, populatedDefault: true, coord: { x: -3.75, y: -3.125 }, dockCoord: { x: -2.80, y: -3.125, theta: 3.141593 }, openFaceNormalRos: { x:  1, y: 0 }, status: 'OnShelf' },
+  { id: 4,  code: 'B-0004', sku: 'MECH-330', name: 'Cụm Bánh Răng Cơ Khí',      category: 'Fragile',  weightKg: 5.0,  rackId: 'R04', slot: 'R04-L0-P2', level: 0, bay: 2, populatedDefault: true, coord: { x: -1.25, y: -3.665 }, dockCoord: { x: -0.30, y: -3.665, theta: 3.141593 }, openFaceNormalRos: { x:  1, y: 0 }, status: 'OnShelf' },
+  { id: 5,  code: 'B-0005', sku: 'CHEM-712', name: 'Hóa Chất Chống Ẩm',         category: 'Heavy',    weightKg: 30.0, rackId: 'R05', slot: 'R05-L2-P0', level: 2, bay: 0, populatedDefault: true, coord: { x:  3.75, y:  0.540 }, dockCoord: { x:  2.80, y:  0.540, theta: 0.0 },      openFaceNormalRos: { x: -1, y: 0 }, status: 'OnShelf' },
+  { id: 6,  code: 'B-0006', sku: 'SENS-205', name: 'Cảm Biến LiDAR 2D',         category: 'Standard', weightKg: 15.0, rackId: 'R06', slot: 'R06-L2-P1', level: 2, bay: 1, populatedDefault: true, coord: { x:  1.25, y:  0.000 }, dockCoord: { x:  0.30, y:  0.000, theta: 0.0 },      openFaceNormalRos: { x: -1, y: 0 }, status: 'OnShelf' },
+  { id: 7,  code: 'B-0007', sku: 'CHIP-881', name: 'Vi Xử Lý Jetson Xavier',    category: 'Standard', weightKg: 15.0, rackId: 'R07', slot: 'R07-L1-P2', level: 1, bay: 2, populatedDefault: true, coord: { x: -1.25, y: -0.540 }, dockCoord: { x: -0.30, y: -0.540, theta: 3.141593 }, openFaceNormalRos: { x:  1, y: 0 }, status: 'OnShelf' },
+  { id: 8,  code: 'B-0008', sku: 'TOOL-504', name: 'Bộ Hiệu Chuẩn Laser',       category: 'Fragile',  weightKg: 5.0,  rackId: 'R08', slot: 'R08-L0-P1', level: 0, bay: 1, populatedDefault: true, coord: { x: -3.75, y:  0.000 }, dockCoord: { x: -2.80, y:  0.000, theta: 3.141593 }, openFaceNormalRos: { x:  1, y: 0 }, status: 'OnShelf' },
+  { id: 9,  code: 'B-0009', sku: 'ROBO-619', name: 'Khớp Robot 5-DOF',          category: 'Fragile',  weightKg: 5.0,  rackId: 'R09', slot: 'R09-L3-P0', level: 3, bay: 0, populatedDefault: true, coord: { x:  3.75, y: -2.585 }, dockCoord: { x:  2.80, y: -2.585, theta: 0.0 },      openFaceNormalRos: { x: -1, y: 0 }, status: 'OnShelf' },
+  { id: 10, code: 'B-0010', sku: 'CABL-112', name: 'Cuộn Cáp Robot Chịu Uốn',   category: 'Fragile',  weightKg: 5.0,  rackId: 'R10', slot: 'R10-L3-P2', level: 3, bay: 2, populatedDefault: true, coord: { x:  1.25, y: -3.665 }, dockCoord: { x:  0.30, y: -3.665, theta: 0.0 },      openFaceNormalRos: { x: -1, y: 0 }, status: 'OnShelf' },
+  { id: 11, code: 'B-0011', sku: 'LENS-303', name: 'Cụm Kính Stereo Camera',    category: 'Standard', weightKg: 15.0, rackId: 'R11', slot: 'R11-L2-P2', level: 2, bay: 2, populatedDefault: true, coord: { x: -1.25, y:  2.585 }, dockCoord: { x: -0.30, y:  2.585, theta: 3.141593 }, openFaceNormalRos: { x:  1, y: 0 }, status: 'OnShelf' },
+  { id: 12, code: 'B-0012', sku: 'POWR-990', name: 'Biến Áp Công Nghiệp',       category: 'Heavy',    weightKg: 30.0, rackId: 'R12', slot: 'R12-L3-P1', level: 3, bay: 1, populatedDefault: true, coord: { x: -3.75, y:  3.125 }, dockCoord: { x: -2.80, y:  3.125, theta: 3.141593 }, openFaceNormalRos: { x:  1, y: 0 }, status: 'OnShelf' },
 ];
 
 export interface TelemetryState {
@@ -76,6 +187,16 @@ export interface TelemetryState {
   fsmState: string;
   carriedItem: string | null;
   selectedBoxId: number;
+  activePlanner: PlannerAlgorithmId;
+  plannerStatus: {
+    confirmedByRos: boolean;
+    planMs: number;
+    nodesExpanded: number;
+    pathLengthM: number;
+    localController: string;
+    lastSwitchedAt: number;
+  };
+  manipulatorTelemetry: ManipulatorTelemetry | null;
   currentGoal: { x: number; y: number } | null;
   path: PathPoint[];
   scan: LaserScanData | null;
@@ -122,6 +243,16 @@ export class RosBridgeClient {
     fsmState: 'Idle',
     carriedItem: null,
     selectedBoxId: 3,
+    activePlanner: 'astar',
+    plannerStatus: {
+      confirmedByRos: false,
+      planMs: 0,
+      nodesExpanded: 0,
+      pathLengthM: 0,
+      localController: 'pure_pursuit',
+      lastSwitchedAt: 0
+    },
+    manipulatorTelemetry: null,
     currentGoal: null,
     path: [],
     scan: null,
@@ -306,12 +437,16 @@ export class RosBridgeClient {
     this.subTopic('/planned_path', 'nav_msgs/Path');
     this.subTopic('/clock', 'rosgraph_msgs/Clock');
     this.subTopic('/nav/leg_result', 'std_msgs/String');
+    this.subTopic('/mission/state', 'std_msgs/String');
     this.subTopic('/sim/ack', 'std_msgs/String');
     this.subTopic('/sim/arm_state', 'std_msgs/String');
+    this.subTopic('/sim/manipulator_telemetry', 'std_msgs/String');
+    this.subTopic('/nav/active_planner', 'std_msgs/String');
     this.subTopic('/costmap', 'nav_msgs/OccupancyGrid');
 
     // Explicitly advertise published topics to rosbridge
     this.advertiseTopic('/move_base_simple/goal', 'geometry_msgs/PoseStamped');
+    this.advertiseTopic('/nav/set_planner', 'std_msgs/String');
     this.advertiseTopic('/mission/start', 'std_msgs/String');
     this.advertiseTopic('/sim/attach_item', 'std_msgs/Int32');
     this.advertiseTopic('/sim/release_item', 'std_msgs/Empty');
@@ -389,9 +524,46 @@ export class RosBridgeClient {
         const res = JSON.parse(msg.msg.data);
         this.addLog(res.outcome === 'succeeded' ? 'success' : 'warn', `Leg result: ${res.outcome} ${res.reason || ''}`);
       } catch {}
+    } else if (msg.topic === '/mission/state') {
+      const st = String(msg.msg.data).trim();
+      this.state.fsmState = st;
+      this.addLog('info', `[ROS FSM] Trạng thái nhiệm vụ: ${st}`);
     } else if (msg.topic === '/sim/arm_state') {
       const st = String(msg.msg.data).trim();
       this.state.heartbeat.armState = st;
+    } else if (msg.topic === '/sim/manipulator_telemetry') {
+      try {
+        const m = JSON.parse(msg.msg.data);
+        this.state.manipulatorTelemetry = {
+          phase: String(m.phase || 'UNKNOWN'),
+          ikResidualMm: Number(m.ik_residual_mm || 0),
+          tcpErrorMm: Number(m.tcp_error_mm || 0),
+          gripSafetyFactor: Number(m.grip_sf || 0),
+          maxDriftMm: Number(m.max_drift_mm || 0),
+          placementErrorCm: Number(m.placement_error_cm || 0),
+          subCmOk: Boolean(m.sub_cm_ok),
+          settleDurationSec: Number(m.settle_s || 0),
+          settledSpeedMps: Number(m.settled_speed_mps || 0),
+          minSdfClearanceCm: Number(m.min_sdf_cm || 0),
+          zmpMarginPct: Number(m.zmp_margin_pct || 0),
+          dualPadContact: Boolean(m.dual_pad_contact),
+          settledTiltDeg: Number(m.settled_tilt_deg || 0)
+        };
+      } catch {}
+    } else if (msg.topic === '/nav/active_planner') {
+      try {
+        const info = JSON.parse(msg.msg.data);
+        const algo = (info.algorithm || 'astar') as PlannerAlgorithmId;
+        this.state.activePlanner = algo;
+        this.state.plannerStatus = {
+          confirmedByRos: true,
+          planMs: Number(info.plan_ms || 0),
+          nodesExpanded: Number(info.nodes_expanded || 0),
+          pathLengthM: Number(info.path_length_m || 0),
+          localController: String(info.local_controller || 'pure_pursuit'),
+          lastSwitchedAt: Date.now()
+        };
+      } catch {}
     } else if (msg.topic === '/sim/ack') {
       try {
         const ack = JSON.parse(msg.msg.data);
@@ -418,6 +590,39 @@ export class RosBridgeClient {
     if (box) {
       this.addLog('info', `Đã chọn thùng hàng: [${box.code}] ${box.name} (${box.weightKg}kg) tại ${box.slot}`);
     }
+    this.notify();
+  }
+
+  public setPlannerAlgorithm(algo: PlannerAlgorithmId) {
+    const entry = PLANNER_CATALOG.find((p) => p.id === algo) || PLANNER_CATALOG[3];
+    this.state.activePlanner = entry.id;
+    this.state.plannerStatus = {
+      ...this.state.plannerStatus,
+      confirmedByRos: false,
+      localController: entry.id === 'dstar_dwa' ? 'dwa' : entry.id === 'deep_rl' ? 'deep_rl' : 'pure_pursuit',
+      lastSwitchedAt: Date.now()
+    };
+
+    if (this.demoMode) {
+      this.state.plannerStatus.confirmedByRos = true;
+      this.addLog('info', `[DEMO] Đã chuyển thuật toán điều hướng -> ${entry.label} (${entry.category})`);
+      this.notify();
+      return;
+    }
+
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.addLog('warn', `Đã chọn trước thuật toán [${entry.label}] (chờ ROSBridge ws://localhost:9090 kết nối để đồng bộ /nav/set_planner).`);
+      this.notify();
+      return;
+    }
+
+    this.addLog('info', `[ROS /nav/set_planner] Chuyển đổi thuật toán điều hướng -> ${entry.label} (${entry.id})`);
+    this.ws.send(JSON.stringify({
+      op: 'publish',
+      topic: '/nav/set_planner',
+      type: 'std_msgs/String',
+      msg: { data: entry.id }
+    }));
     this.notify();
   }
 
@@ -567,10 +772,19 @@ export class RosBridgeClient {
     }));
   }
 
-  public startMission(scenarioId: string = 'S-00', boxId?: number) {
+  public startMission(
+    scenarioId: string = 'S-00',
+    boxId?: number,
+    dropStation?: { x: number; y: number; theta?: number; name?: string },
+    slotOverride?: CargoBoxItem
+  ) {
     const targetBoxId = boxId || this.state.selectedBoxId || 3;
-    const box = CARGO_BOX_CATALOG.find((b) => b.id === targetBoxId) || CARGO_BOX_CATALOG[2];
-    this.addLog('info', `Starting scenario mission ${scenarioId} for box [${box.code}] at ${box.rackId}...`);
+    const box = slotOverride || CARGO_BOX_CATALOG.find((b) => b.id === targetBoxId) || CARGO_BOX_CATALOG[2];
+    const drop = dropStation || { x: 6.32, y: 5.87, theta: 0.0, name: 'Trạm Chính' };
+    this.addLog(
+      'info',
+      `Khởi chạy nhiệm vụ [${scenarioId}]: Lấy thùng [${box.code}] (${box.category}) tại ${box.slot} -> Giao tại ${drop.name}...`
+    );
     if (this.demoMode) {
       this.state.fsmState = 'ToShelf';
       this.notify();
@@ -584,10 +798,14 @@ export class RosBridgeClient {
     const payload = JSON.stringify({
       scenario: scenarioId,
       item_id: box.id,
-      category: box.category,
+      slot_id: box.slot,
+      category: box.category === 'Heavy' ? 'Heavy' : box.category,
       dock_x: box.dockCoord.x,
       dock_y: box.dockCoord.y,
-      theta: box.dockCoord.theta
+      theta: box.dockCoord.theta,
+      drop_x: drop.x,
+      drop_y: drop.y,
+      drop_theta: drop.theta || 0.0
     });
 
     this.ws.send(JSON.stringify({
@@ -596,9 +814,6 @@ export class RosBridgeClient {
       type: 'std_msgs/String',
       msg: { data: payload }
     }));
-
-    // Also dispatch goal directly so navigation starts immediately
-    this.dispatchGoal(box.dockCoord.x, box.dockCoord.y, box.dockCoord.theta);
   }
 
   public cancelNav() {
