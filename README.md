@@ -10,17 +10,22 @@ A comprehensive autonomous warehouse logistics robotics simulation built in **Un
 flowchart LR
     subgraph WIN["Windows 11 / 10"]
         UNITY["Unity 2021.1.11f1 (URP)<br/>Physics World + TurtleBot3 Waffle Pi<br/>LiDAR (360) · Odom · Clock · ItemCarrier"]
+        WEB["Web Dashboard (Next.js :3000)<br/>Task Dispatcher · Planner Selector · Live Map"]
     end
     subgraph WSL["WSL2 · Ubuntu 20.04 · ROS Noetic"]
         ENDPOINT["ROS-TCP-Endpoint (:10000)<br/>Bidirectional TCP Bridge"]
-        NAV["turtlebot_control (Python)<br/>astar_planner · path_follower<br/>Live 2Hz Costmap · Flank Guard"]
+        ROSBRIDGE["rosbridge_websocket (:9090)<br/>WebSocket Bridge for Dashboard"]
+        NAV["turtlebot_control (Python)<br/>astar_planner · path_follower<br/>Live 2Hz Costmap · Pure Pursuit"]
         APP["warehouse_mission (Python)<br/>orchestrator · task_manager · profiles"]
         EVAL["warehouse_eval (Python)<br/>metrics · CSV export · S-00..S-05"]
     end
     DB[("MySQL 8<br/>Docker :3307")]
 
     UNITY <-->|"TCP 127.0.0.1:10000<br/>/map · /scan · /robot/pose · /cmd_vel"| ENDPOINT
+    WEB <-->|"ws://localhost:9090"| ROSBRIDGE
     ENDPOINT <--> NAV
+    ROSBRIDGE <--> APP
+    ROSBRIDGE <--> NAV
     UNITY <-->|"/sim/attach_item · /sim/release_item<br/>/sim/collision · /sim/ack"| APP
     NAV <-->|"/move_base_simple/goal · /nav/replan<br/>/nav/leg_result"| APP
     APP <--> DB
@@ -34,7 +39,7 @@ flowchart LR
 1. [Features & Capabilities](#1-features--capabilities)
 2. [Prerequisites & System Requirements](#2-prerequisites--system-requirements)
 3. [Step-by-Step Installation Guide](#3-step-by-step-installation-guide)
-4. [Quick Start (1-Click Run)](#4-quick-start-1-click-run)
+4. [Quick Start (Web Dashboard + ROS + Unity)](#4-quick-start-web-dashboard--ros--unity)
 5. [Interactive Testing & Obstacle Avoidance Demo](#5-interactive-testing--obstacle-avoidance-demo)
 6. [Running Automated Tests (135/135 Unit & Integration Tests)](#6-running-automated-tests)
 7. [Repository Structure](#7-repository-structure)
@@ -72,6 +77,7 @@ flowchart LR
 | **WSL2** with **Ubuntu 20.04** | Ubuntu 20.04 Focal *(not 22.04/24.04)* | Linux environment for ROS 1 Noetic |
 | **ROS 1 Noetic Desktop-Full** | Noetic | ROS backend, catkin, RViz |
 | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | Latest (with WSL integration) | MySQL 8 warehouse database (:3307) |
+| [Node.js](https://nodejs.org/) | 18+ / 20+ LTS | Next.js Web Dashboard (`dashboard/`) |
 
 ---
 
@@ -116,8 +122,8 @@ sudo apt install -y ros-noetic-desktop-full python3-rosdep python3-catkin-tools 
 sudo rosdep init
 rosdep update
 
-# 4. Install additional runtime dependencies
-sudo apt install -y python3-pymysql python-is-python3 ros-noetic-turtlebot3-description psmisc
+# 4. Install additional runtime dependencies (including rosbridge for Web Dashboard)
+sudo apt install -y python3-pymysql python-is-python3 ros-noetic-turtlebot3-description ros-noetic-rosbridge-server psmisc
 ```
 
 ---
@@ -189,32 +195,52 @@ docker compose ps
    - ROS IP Address: `127.0.0.1`
    - ROS Port: `10000`
 
----
-
-## 4. Quick Start (1-Click Run)
-
-You have two convenient ways to run the complete simulation:
-
-### Method A: Directly from Unity Editor (Recommended)
-1. In Unity Editor's top menu bar, click:
-   **`Robotics > Warehouse > 1. Launch ROS System & RViz (WSL)`**
-   *(This automatically cleans stale processes, starts ROS master, ROS-TCP-Endpoint on port 10000, A\* Planner, Path Follower, and opens RViz in WSL).*
-2. In Unity, press the **Play** button (▶️).
-   *(The HUD arrows in the top-left corner turn blue, indicating a connected TCP bridge).*
-3. In Unity Editor's menu, click:
-   **`Robotics > Warehouse > 2. Start Mission Node (WSL)`**
-   *(The robot starts autonomous dispatch: drives to target shelf, attaches cargo box, returns to drop-off station, and unloads).*
-4. When finished, click:
-   **`Robotics > Warehouse > 3. Clean Stop All ROS (WSL)`**
+### Step 3.6: Initialize Web Dashboard (Windows PowerShell)
+Run once on Windows PowerShell (not inside WSL bash) to install frontend dependencies:
+```powershell
+cd d:\Project\Mobile_Robo_SuppliesChain\dashboard
+npm install
+```
 
 ---
 
-### Method B: Using Windows Batch Files
-In the root directory of the project, double-click:
-1. Double-click [`start_ros.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/start_ros.bat) $\to$ Launches ROS Backend & RViz.
-2. In Unity, press **Play**.
-3. Double-click [`start_mission.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/start_mission.bat) $\to$ Starts mission execution.
-4. When done, double-click [`stop_ros.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/stop_ros.bat) $\to$ Cleans up all WSL background processes.
+## 4. Quick Start (Web Dashboard + ROS + Unity)
+
+Recommended startup order for full system (Unity Physics + ROS 1 Brain + Next.js Web Dashboard):
+
+### Step 1: Start ROS 1 Backend (WSL2 Ubuntu 20.04)
+Choose **one** of the following:
+- **Option A — 1-Click Batch File (Windows)**: Double-click [`start_ros.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/start_ros.bat) in the project root.
+- **Option B — Unity Editor Menu**: Click **`Robotics > Warehouse > 1. Launch ROS System & RViz (WSL)`**.
+- **Option C — Manual WSL Terminal (`Ubuntu-20.04`)**:
+  ```bash
+  source /opt/ros/noetic/setup.bash
+  source ~/nav_ws/devel/setup.bash
+  roslaunch warehouse_bringup bringup.launch
+  # Optional without RViz window:
+  # roslaunch warehouse_bringup bringup.launch rviz:=false
+  ```
+  *(This starts `rosmaster`, `ROS-TCP-Endpoint` on `:10000`, `turtlebot_control` navigation, `warehouse_mission` orchestrator, and `rosbridge_websocket` on `ws://localhost:9090`.)*
+
+### Step 2: Open & Run Unity (`WarehouseProjectURP`)
+1. Open **Unity Hub** $\to$ open project **`WarehouseProjectURP`** (Editor **`2021.1.11f1`**).
+2. Open scene **`Assets/Scenes/Warehouse.unity`**.
+3. Press the **Play** button (**▶️**) in Unity Editor.
+   *(Wait until the top-left HUD / Console shows TCP connected to `127.0.0.1:10000` and `/clock` + `/map` publishing).*
+
+### Step 3: Start & Open Web Dashboard (Windows PowerShell)
+Open **Windows PowerShell** (make sure it is PowerShell, **not** the WSL bash prompt):
+```powershell
+cd d:\Project\Mobile_Robo_SuppliesChain\dashboard
+npm run dev
+```
+Then open your browser at **http://localhost:3000**.
+- The dashboard automatically connects to ROS via `ws://localhost:9090`.
+- Choose a cargo slot (e.g., `B-0003 / R03-L1-P1`), select a planning algorithm in **Planner Selector**, and click **`Chạy Toàn Trình (Tới Kệ → Gắp → Giao)`** to run a full autonomous pick-and-deliver cycle.
+
+### Optional: Headless Mission / Cleanup Scripts
+- **Run default `S-00` mission without Web Dashboard**: Double-click [`start_mission.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/start_mission.bat) or click **`Robotics > Warehouse > 2. Start Mission Node (WSL)`**.
+- **Stop all ROS processes cleanly**: Double-click [`stop_ros.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/stop_ros.bat) or click **`Robotics > Warehouse > 3. Clean Stop All ROS (WSL)`**.
 
 ---
 
@@ -268,6 +294,10 @@ Mobile_Robo_SuppliesChain/
 ├── start_ros.bat                              # 1-Click launcher: ROS Backend & RViz
 ├── start_mission.bat                          # 1-Click launcher: Autonomous Mission
 ├── stop_ros.bat                               # 1-Click stopper: Clean WSL ROS shutdown
+├── dashboard/                                 # Next.js Web Dashboard (:3000 -> rosbridge :9090)
+│   ├── src/components/TaskDispatcher.tsx      # Slot task dispatcher & full-mission trigger
+│   ├── src/components/PlannerSelector.tsx     # Live algorithm switching (A*, D* Lite, etc.)
+│   └── src/lib/rosBridge.ts                   # ROSBridge v2.0 WebSocket client
 ├── docs/                                      # PRD, Architecture, ADRs, Test Plan
 │   ├── LOOP_PROGRESS.md                       # Iteration development & optimization logs
 │   ├── setup-windows-wsl.md                   # Extended WSL2 setup troubleshooting
