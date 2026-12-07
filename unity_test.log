@@ -1,7 +1,0 @@
-[Licensing::Module] Channel doesn't exist: "LicenseClient-Penguinne"
-[Licensing::Module] Successfully launched the LicensingClient (PId: 16476)
-[Licensing::Module] Timed-out after 5.30s, waiting for channel: "LicenseClient-Penguinne"
-IPC channel to LicensingClient doesn't exist; falling back to Legacy licensing
-BatchMode: Unity has not been activated with a valid License. Could be a new activation or renewal...
-
-[UnityConnectServicesConfig] config is NOT valid, switching to default
