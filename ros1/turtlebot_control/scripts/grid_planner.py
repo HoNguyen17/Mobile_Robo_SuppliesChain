@@ -15,6 +15,33 @@ from typing import Dict, Iterator, List, Optional, Sequence, Tuple
 
 SQRT2 = math.sqrt(2.0)
 OCCUPIED = 100
+# Step costs of both searches (A* here, D* Lite in dstar_lite.py): integers, so both work with exactly the same costs and
+# no rounding decides between them. 10^12 per cell: two different grid path costs (a straight + b diagonal steps) differ
+# by about 3e-4 cell = 3e8 or more for paths under 1000 cells, while the rounding of sqrt(2) is below 0.5.
+STRAIGHT = 10**12
+DIAGONAL = 1414213562373  # round(sqrt(2) * STRAIGHT)
+# A grid has many paths of the same cost (the staircases of one route, and sometimes two sides of a rack). Which one a
+# search returns depends on its order, so A* and D* Lite would return different paths and, after smoothing, different
+# routes (9.34 m against 9.01 m on the S-04 route). Entering cell v therefore costs TIE[v] more, a fixed pseudo-random
+# number below 2^17: at most 1.3e8 over 1000 cells, below the smallest real cost difference, so the path stays
+# optimal in steps and length, and with it the optimum is (almost surely) unique. Both searches use the same TIE.
+TIE_RANGE = 1 << 17
+_TIE_CACHE = {}  # type: Dict[int, List[int]]
+
+
+def tie_costs(n: int) -> List[int]:
+    """The tie-breaking extra cost of entering each of n cells: the same list for every search on a grid of n cells."""
+    cached = _TIE_CACHE.get(n)
+    if cached is None:
+        cached = []
+        for i in range(n):
+            x = (i * 0x9E3779B1 + 0x7F4A7C15) & 0xFFFFFFFF   # a fixed 32-bit integer hash of the cell index
+            x ^= x >> 16
+            x = (x * 0x85EBCA6B) & 0xFFFFFFFF
+            x ^= x >> 13
+            cached.append(x % TIE_RANGE)
+        _TIE_CACHE[n] = cached
+    return cached
 # Two grid-line crossings closer than this (in segment length fractions) count as
 # one crossing of a grid corner.
 CORNER_EPS = 1e-9
@@ -197,7 +224,7 @@ class InflatedMaps:
     inflation radius changes (a category profile). At most `limit` radii are kept.
     """
 
-    def __init__(self, grid: Grid, limit: int = 4) -> None:
+    def __init__(self, grid: Grid, limit: int = 24) -> None:   # 24: the lethal radii plus their cost gradient (ADR-031)
         self.grid = grid
         self._limit = limit
         self._by_radius: Dict[float, Grid] = {}
@@ -230,49 +257,104 @@ def astar(grid: Grid, start: int, goal: int) -> Optional[List[int]]:
 
     A diagonal step is refused when either side cell is blocked (no corner cutting).
     """
+    return astar_search(grid, start, goal)[0]
+
+
+def astar_search(grid: Grid, start: int, goal: int) -> Tuple[Optional[List[int]], int]:
+    """(cell path from start to goal or None, number of expanded cells).
+
+    Textbook A* (Hart, Nilsson & Raphael 1968) with a closed set: 8-connected, no corner cutting, the octile distance as
+    a consistent heuristic, and the same integer step costs as D* Lite (STRAIGHT, DIAGONAL, plus the
+    tie-breaking TIE of the entered cell), so both return the same optimal path. Remaining ties in f go to the smaller h. Written to the same standard as
+    DStarLite in dstar_lite.py (inlined neighbour tests, a fast path away from the border), so a timing comparison
+    measures the algorithms and not the effort that went into one implementation.
+    """
     w, h = grid.width, grid.height
+    data = grid.data
+    if data[start] != 0 or data[goal] != 0:
+        return None, 0
     n = w * h
-    g = [float("inf")] * n
+    inf = float("inf")
+    tie = tie_costs(n)
+    cell_cost = getattr(grid, "cost", None) or bytes(n)   # the cost of entering a cell (ADR-031); none: all zero
+    g = [inf] * n
     parent = [-1] * n
-    closed = [False] * n
-    g[start] = 0.0
-    open_heap = [(_octile(grid, start, goal), start)]  # (f, cell): smallest f first
+    closed = bytearray(n)
+    gx, gy = goal % w, goal // w
+    d_minus = DIAGONAL - 2 * STRAIGHT
 
-    while open_heap:
-        _, current = heapq.heappop(open_heap)
-        if closed[current]:
-            continue  # stale duplicate entry
-        if current == goal:
+    def heur(c: int) -> int:
+        dx = abs(c % w - gx)
+        dy = abs(c // w - gy)
+        return STRAIGHT * (dx + dy) + d_minus * (dx if dx < dy else dy)
+
+    g[start] = 0
+    h0 = heur(start)
+    heap = [(h0, h0, start)]  # (f, h, cell)
+    push, pop = heapq.heappush, heapq.heappop
+    expanded = 0
+    while heap:
+        _f, _h, u = pop(heap)
+        if closed[u]:
+            continue  # a stale duplicate
+        if u == goal:
             path = []
-            while current != -1:
-                path.append(current)
-                current = parent[current]
+            while u != -1:
+                path.append(u)
+                u = parent[u]
             path.reverse()
-            return path
-
-        closed[current] = True
-        cx, cz = current % w, current // w
-        for dz in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                if dx == 0 and dz == 0:
-                    continue
-                nx, nz = cx + dx, cz + dz
-                if nx < 0 or nz < 0 or nx >= w or nz >= h:
-                    continue
-                ni = nz * w + nx
-                if is_blocked(grid, ni) or closed[ni]:
-                    continue
-                diagonal = dx != 0 and dz != 0
-                if diagonal and (
-                    is_blocked(grid, cz * w + nx) or is_blocked(grid, nz * w + cx)
-                ):
-                    continue
-                new_g = g[current] + (SQRT2 if diagonal else 1.0)
-                if new_g < g[ni]:
-                    g[ni] = new_g
-                    parent[ni] = current
-                    heapq.heappush(open_heap, (new_g + _octile(grid, ni, goal), ni))
-    return None
+            return path, expanded
+        closed[u] = 1
+        expanded += 1
+        gu = g[u]
+        cx, cy = u % w, u // w
+        if 0 < cx < w - 1 and 0 < cy < h - 1:
+            e, wst, nth, sth = data[u + 1] == 0, data[u - 1] == 0, data[u + w] == 0, data[u - w] == 0
+            steps = []
+            if e:
+                steps.append((u + 1, STRAIGHT))
+            if wst:
+                steps.append((u - 1, STRAIGHT))
+            if nth:
+                steps.append((u + w, STRAIGHT))
+            if sth:
+                steps.append((u - w, STRAIGHT))
+            if e and nth and data[u + w + 1] == 0:
+                steps.append((u + w + 1, DIAGONAL))
+            if wst and nth and data[u + w - 1] == 0:
+                steps.append((u + w - 1, DIAGONAL))
+            if e and sth and data[u - w + 1] == 0:
+                steps.append((u - w + 1, DIAGONAL))
+            if wst and sth and data[u - w - 1] == 0:
+                steps.append((u - w - 1, DIAGONAL))
+        else:
+            steps = []
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    nx, ny = cx + dx, cy + dy
+                    if nx < 0 or ny < 0 or nx >= w or ny >= h:
+                        continue
+                    v = ny * w + nx
+                    if data[v] != 0:
+                        continue
+                    if dx and dy:
+                        if data[cy * w + nx] != 0 or data[ny * w + cx] != 0:
+                            continue
+                        steps.append((v, DIAGONAL))
+                    else:
+                        steps.append((v, STRAIGHT))
+        for v, cost in steps:
+            if closed[v]:
+                continue
+            ng = gu + cost + tie[v] + cell_cost[v]
+            if ng < g[v]:
+                g[v] = ng
+                parent[v] = u
+                hv = heur(v)
+                push(heap, (ng + hv, hv, v))
+    return None, expanded
 
 
 # ---------------- line of sight and smoothing ----------------
@@ -318,6 +400,46 @@ def line_of_sight(grid: Grid, a: Point, b: Point) -> bool:
         0 <= i < w and 0 <= j < h and grid.data[j * w + i] == 0
         for i, j in cells_on_segment(grid, a, b)
     )
+
+
+def _densify(points: List[Point], step: float) -> List[Point]:
+    out = [points[0]]
+    for a, b in zip(points, points[1:]):
+        n = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) / step))
+        for k in range(1, n):
+            out.append((a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n))
+        out.append(b)   # the exact corner: the path must still end exactly at the goal
+    return out
+
+
+def _shortcut(grid: Grid, points: List[Point]) -> List[Point]:
+    """From each kept point, go to the last point that is still in straight sight along the sequence."""
+    out = [points[0]]
+    i, n = 0, len(points)
+    while i < n - 1:
+        j = i + 1
+        while j + 1 < n and line_of_sight(grid, points[i], points[j + 1]):
+            j += 1
+        out.append(points[j])
+        i = j
+    return out
+
+
+def taut(grid: Grid, points: List[Point], passes: int = 4) -> List[Point]:
+    """Pull a cell path tight: shortcut, then repeatedly put points back every cell along the result and shortcut
+    forwards and backwards, until nothing changes. The corners move to the obstacle corners, so the route no longer
+    depends on which staircase of equal cost the search returned. Every segment stays in free cells."""
+    if len(points) < 3:
+        return list(points)
+    p = _shortcut(grid, points)
+    for _ in range(passes):
+        q = _shortcut(grid, _densify(p, grid.res))
+        q = list(reversed(_shortcut(grid, list(reversed(_densify(q, grid.res))))))
+        same = len(q) == len(p) and all(abs(a[0] - b[0]) < 1e-9 and abs(a[1] - b[1]) < 1e-9 for a, b in zip(p, q))
+        p = q
+        if same:
+            break
+    return p
 
 
 def smooth(grid: Grid, points: List[Point]) -> List[Point]:
@@ -380,7 +502,7 @@ def plan_inflated(
         points.insert(0, (start[0], start[1]))
     if goal_cell == cell_index(grid, goal[0], goal[1]):
         points[-1] = (goal[0], goal[1])
-    return smooth(grid, points)
+    return taut(grid, points)
 
 
 def _require_finite(start: Point, goal: Point) -> None:

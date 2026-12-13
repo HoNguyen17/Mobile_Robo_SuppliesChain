@@ -24,6 +24,29 @@ class TestTaskManager(unittest.TestCase):
         self.assertEqual(task.dropoff_pose.x, 6.32)
         self.assertEqual(task.dropoff_pose.y, 5.87)
 
+    def test_benchmark_default_task_does_not_read_the_slot_manifest(self):
+        task, _ = self.mgr.get_next_task(scenario_id="S-00")
+        self.assertEqual(task.item_id, 1)
+        self.assertIsNone(self.mgr.get_slot_by_id(3))
+
+    def test_operations_task_drives_to_the_slot_dock_pose(self):
+        mgr = TaskManager(buffer_dir=self.temp_dir, ops_box_id=3)
+        task, from_fallback = mgr.get_next_task(scenario_id="S-00")
+        self.assertTrue(from_fallback)
+        self.assertEqual(task.item_id, 3)
+        self.assertEqual(mgr.get_slot_by_id(3)["slot_id"], "R03-L1-P1")
+        self.assertAlmostEqual(task.shelf_pose.x, -2.80, places=3)
+        self.assertAlmostEqual(task.shelf_pose.y, -3.125, places=3)
+        self.assertAlmostEqual(task.shelf_pose.theta, 3.141593, places=5)
+        self.assertEqual(task.category, "Heavy")
+        self.assertAlmostEqual(task.dropoff_pose.x, 6.32, places=3)
+
+    def test_unknown_operations_box_falls_back_to_the_benchmark_task(self):
+        mgr = TaskManager(buffer_dir=self.temp_dir, ops_box_id=999)
+        task, _ = mgr.get_next_task(scenario_id="S-00")
+        self.assertEqual(task.item_id, 1)
+        self.assertAlmostEqual(task.shelf_pose.x, -3.75, places=3)
+
     def test_fallback_buffered_reporting(self):
         summary = RunSummary(
             task_id=1,

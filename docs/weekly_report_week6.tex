@@ -1,0 +1,217 @@
+\documentclass[12pt]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{times}
+\usepackage{array}
+\usepackage{hyperref}
+\usepackage{fancyhdr}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[R]{\thepage}
+\renewcommand{\headrulewidth}{0pt}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+
+\begin{document}
+
+% ==============================================================================
+% PAGE 1: TITLE & COVER TABLE
+% ==============================================================================
+\begin{center}
+    \vspace*{3.5cm}
+    {\Large \textbf{Weekly Report}}\\[0.8cm]
+    {\large \textbf{Physical TurtleBot3 Waffle Pi in Unity Driven by\\[0.3cm] ROS 1 Navigation: Milestone M2}}\\[1.0cm]
+    {\large Project}\\[0.4cm]
+    {\large Dr.-Ing. Quang Huan Dong}\\[0.4cm]
+    {\large October 12, 2026}
+\end{center}
+
+\vspace*{\fill}
+
+\begin{table}[h!]
+\centering
+\begin{tabular}{|p{3.8cm}|p{11.2cm}|}
+\hline
+Course & Project \\
+\hline
+Instructor & Dr.-Ing. Quang Huan Dong \\
+\hline
+Use case & UC6 --- Mobile robot warehouse retrieval \& delivery (obstacle-avoidance theme) \\
+\hline
+Team no. / name & 6 \\
+\hline
+Team members & Nguyen Ho Nguyen \\
+             & Vuong Gia Kiet \\
+             & Truong Thien Nhan \\
+             & Ngo Anh Hieu \\
+\hline
+Reporting week & Week 6 (06.10.2026--12.10.2026) \\
+\hline
+\end{tabular}
+\end{table}
+
+\newpage
+
+% ==============================================================================
+% PAGE 2: PROGRESS REPORT - SUMMARY & CORE WORK
+% ==============================================================================
+
+\begin{center}
+\textbf{\large Weekly Progress Report: Dynamic Obstacle Avoidance, Real-Time Costmap, and Cargo Retrieval in ROS 1 \& Unity}
+\end{center}
+
+\begin{center}
+\textbf{Summary}
+\end{center}
+
+This week the team advanced the UC6 autonomous logistics stack from baseline navigation (Milestone M1) to full dynamic obstacle avoidance, reactive replanning, and cargo mission execution (Milestone M2). We systematically resolved three critical failure modes identified during closed-loop simulation: (a) infinite replanning deadlocks at the shelf docking station, (b) costmap inflation latency on RViz, and (c) lateral chassis clipping against obstacles during cornering. 
+
+To overcome these challenges, the team integrated real-time 2~Hz costmap publishing, 3D obstacle footprint dilation, an anti-scraping lateral flank guard (\texttt{check\_flank\_obstacle}), two-zone lookahead replanning, and automated cargo handling via \texttt{ItemCarrier.cs}. Furthermore, a 1-click launch suite was embedded directly into the Unity Editor menu and Windows batch scripts to streamline multi-environment execution. All 135 automated unit, closed-loop, and integration tests passed cleanly (121 in \texttt{turtlebot\_control}, 12 in \texttt{warehouse\_mission}, and 2 in \texttt{warehouse\_eval}). All changes were merged into the \texttt{main} branch.
+
+\begin{center}
+\textbf{Work Completed}
+\end{center}
+
+\textbf{Real-Time 2~Hz Costmap Inflation and 3D Obstacle Footprint Dilation}
+
+The 2D planar LiDAR sensor (\texttt{LaserScanner.cs}) sweeps 360 beams over the horizontal plane at eye height ($0.122\text{ m}$ above the robot base, corresponding to $0.49\text{ m}$ in Unity world space). When dynamic obstacles appear in the aisle, the laser ranges $(r, \theta)$ are projected into global map coordinates using the robot's ground-truth pose:
+\begin{equation}
+px = x_r + r \cos(\text{yaw} + \theta), \quad py = y_r + r \sin(\text{yaw} + \theta)
+\end{equation}
+
+In earlier iterations, the planner only updated and published the costmap upon receiving an explicit goal or replan trigger. Consequently, RViz displayed no inflation while the robot was driving, creating a perceptual delay. Furthermore, planar laser rays only reflected off the exposed front face of the 3D obstacle box, leaving the interior and rear depth hollow on the grid. When the $A^*$ path smoother connected waypoints across the inflated boundary, the resulting tangent line shortcut diagonally across the actual rear volume of the box.
+
+To eliminate these issues, two major algorithmic upgrades were implemented in \texttt{astar\_planner.py}:
+\begin{enumerate}
+    \item \textbf{Footprint Dilation and Depth Extrusion}: Each laser hit cell $(ci, cj)$ is radially padded by a 1-cell neighborhood ($0.05\text{ m}$) and extruded $0.10\text{ m}$ deeper along the beam angle into the obstacle volume. This transforms the single-pixel skin into a solid 3D bounding footprint, ensuring that $A^*$ cannot cut corners through the rear of the obstacle.
+    \item \textbf{Live Costmap Publishing}: A dedicated background publishing routine runs at 2~Hz. As soon as LiDAR detects an obstacle within its $3.5\text{ m}$ range, the active grid is overlaid, inflated, and published immediately to \texttt{/costmap}, providing zero-latency visual feedback in RViz.
+    \item \textbf{Inflation Floor Enforcement}: Adaptive multi-stage inflation tests radii in descending order ($0.40\text{ m} \to 0.35\text{ m} \to 0.30\text{ m} \to 0.28\text{ m}$). An absolute floor of $0.28\text{ m}$ is enforced, guaranteeing at least $7\text{ cm} \dots 20\text{ cm}$ of clearance beyond the robot's $0.21\text{ m}$ diagonal chassis radius.
+\end{enumerate}
+
+\newpage
+
+\noindent\textbf{Table 1}\\
+\textit{Dynamic Obstacle Avoidance and Tracking Parameters}\\
+\begin{tabular}{llll}
+\toprule
+Parameter & Value & Module & Engineering Rationale \\
+\midrule
+LiDAR max range & $3.5\text{ m}$ & \texttt{LaserScanner.cs} & Full LDS-01 sensor range; eliminates artificial $3.0\text{ m}$ cutoff \\
+Costmap publish rate & $2.0\text{ Hz}$ & \texttt{astar\_planner.py} & Real-time RViz updates without CPU saturation \\
+Obstacle dilation & $0.05\text{ m}$ (radial) & \texttt{astar\_planner.py} & Bridges discrete laser hits into continuous solid edges \\
+Beam depth extrusion & $0.10\text{ m}$ & \texttt{astar\_planner.py} & Fills physical depth of solid 3D obstacle boxes \\
+Safe inflation floor & $0.28\text{ m}$ & \texttt{astar\_planner.py} & Preserves $\ge 7\text{ cm}$ clearance for the $0.21\text{ m}$ robot corner \\
+Lookahead replan zone & $0.55\text{ m} \dots 2.80\text{ m}$ & \texttt{path\_follower.py} & Allows fluid curved bypass while robot is moving \\
+Emergency stop zone & $0.18\text{ m} \dots 0.55\text{ m}$ & \texttt{path\_follower.py} & Halts forward motion ($v_{lin}=0$) while preserving $v_{ang}$ \\
+Flank safe clearance & $0.28\text{ m}$ & \texttt{path\_tracker.py} & Detects lateral proximity within $x_r \in [-0.20, 0.35]\text{ m}$ \\
+Flank steering nudge & $\pm 0.35\text{ rad/s}$ & \texttt{path\_follower.py} & Repulsive yaw bias away from obstacle during bypass \\
+Docking standoff limit & $0.32\text{ m}$ & \texttt{path\_follower.py} & Completes leg cleanly; avoids infinite shelf-leg replan \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.4cm}
+\noindent\textit{Note.} All lengths are specified in true robot metres in the ROS \texttt{map} frame. Source: \texttt{ros1/turtlebot\_control}.
+
+\vspace{0.6cm}
+\textbf{Anti-Scraping Flank Clearance Guard (\texttt{check\_flank\_obstacle})}
+
+During cornering maneuvers around obstacles, the robot turns about its wheel axis while tracking smoothed path waypoints. Under standard pure-pursuit control, the frontal corridor check ($x_r > 0.18\text{ m}, |y_r| \le 0.25\text{ m}$) ignores objects beside the chassis. If the robot's heading controller lags or drifts slightly, the outer rear corner of the base can scrape against the obstacle.
+
+To guarantee zero physical contact, a lateral flank monitoring algorithm was added to \texttt{path\_tracker.py}:
+\begin{equation}
+-0.20\text{ m} \le x_r \le 0.35\text{ m} \quad \text{and} \quad |y_r| \le 0.28\text{ m}
+\end{equation}
+
+If any laser return falls within this lateral box:
+\begin{enumerate}
+    \item A repulsive angular velocity bias is injected into the controller: $\Delta \omega = -0.35\text{ rad/s}$ if the obstacle is on the left ($y_r > 0$), or $+0.35\text{ rad/s}$ if on the right ($y_r < 0$).
+    \item The linear speed is clamped to $v_{lin} \le 0.12\text{ m/s}$, enabling the robot to steer away gently until lateral clearance exceeds $28\text{ cm}$.
+\end{enumerate}
+
+\vspace{0.4cm}
+\textbf{Two-Zone Lookahead Replanning and Docking Standoff Arrival}
+
+Previously, the follower only triggered replanning when the robot was stopped within $0.60\text{ m}$ of an obstacle, forcing sudden emergency halts. We replaced this with a two-zone lookahead strategy:
+\begin{itemize}
+    \item \textbf{Lookahead Replan Zone ($0.55\text{ m} \to 2.80\text{ m}$)}: If an obstacle blocks the forward aisle corridor ($|y_r| \le 0.32\text{ m}$), a replan request is issued on \texttt{/nav/replan} while the robot continues cruising forward. The planner computes a smooth bypass trajectory in advance, allowing the robot to curve around the obstacle without stopping.
+    \item \textbf{Emergency Stop Zone ($0.18\text{ m} \to 0.55\text{ m}$)}: If an obstacle drops suddenly in close proximity, $v_{lin}$ is immediately zeroed within 50~ms to prevent collision. Crucially, the angular command $v_{ang} = \text{cmd.angular}$ is preserved, allowing the robot to pivot freely on the spot to face the alternative escape path.
+    \item \textbf{Docking Standoff Arrival}: When approaching the target shelf, the final waypoint is situated at $(-3.23, -3.18)$, facing the shelf leg. Under the strict $0.10\text{ m}$ tolerance, the robot previously halted and entered an infinite replanning loop. By recognizing arrival when remaining distance to destination is $\le 0.32\text{ m}$, the leg successfully terminates (\texttt{SUCCEEDED}), unlocking the cargo attachment sequence.
+\end{itemize}
+
+\newpage
+
+\noindent\textbf{Table 2}\\
+\textit{Automated Test Suite Status (135/135 Tests Passing)}\\
+\begin{tabular}{llll}
+\toprule
+Package & Test Scope & Result & Execution Time \\
+\midrule
+\texttt{turtlebot\_control} & $A^*$ grid planner, line of sight, tracker, flank guard, closed-loop Waffle Pi & 121 / 121 PASS & 4.48 s \\
+\texttt{warehouse\_mission} & Mission orchestrator, task manager, motion profiles, category models & 12 / 12 PASS & 2.10 s \\
+\texttt{warehouse\_eval} & Metrics collection, S-00..S-05 scenario runners, CSV exporter & 2 / 2 PASS & 0.01 s \\
+\midrule
+\textbf{Total} & \textbf{Full automated regression test suite across ROS and Unity} & \textbf{135 / 135 PASS} & \textbf{6.59 s} \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.4cm}
+\noindent\textit{Note.} Tests executed in WSL2 Ubuntu 20.04 using Python 3.8.10 and ROS Noetic. Source: \texttt{ros1/}.
+
+\vspace{0.6cm}
+\textbf{Automated Cargo Lifecycle Integration (\texttt{ItemCarrier.cs})}
+
+The physical cargo box (\texttt{WarehouseCargoBox\_001}, rendered in vibrant orange) is managed visually in Unity by \texttt{ItemCarrier.cs}:
+\begin{itemize}
+    \item \textbf{Pick Up on \texttt{/sim/attach\_item}}: Upon reaching the shelf, the mission orchestrator sends an attachment command. The script disables the box's Collider and destroys its Rigidbody to prevent PhysX penetration impulses against the robot's \texttt{ArticulationBody}. It then animates a smooth 0.6-second parabolic arc, mounting the box securely onto the robot bed at local offset $(0, 0.22, -0.05)\text{ m}$.
+    \item \textbf{Drop Off on \texttt{/sim/release\_item}}: Upon returning to the delivery station, the script deparents the box, animates it onto the drop-off pallet ($Y = 0.40\text{ m}$), and reinstates kinematic PhysX properties. An acknowledgment is returned on \texttt{/sim/ack}.
+\end{itemize}
+
+\vspace{0.4cm}
+\textbf{One-Click Launch Integration}
+
+To eliminate manual WSL terminal configuration and port collision errors, two unified 1-click launch mechanisms were deployed:
+\begin{enumerate}
+    \item \textbf{Unity Editor Menu (\texttt{RosBridgeSetupMenu.cs})}:
+    \begin{itemize}
+        \item \texttt{Robotics > Warehouse > 1. Launch ROS System \& RViz (WSL)}: Cleans stale background processes, launches the ROS TCP endpoint on port 10000, initializes $A^*$ planning and tracking nodes, and opens RViz.
+        \item \texttt{Robotics > Warehouse > 2. Start Mission Node (WSL)}: Dispatches the autonomous retrieval mission.
+        \item \texttt{Robotics > Warehouse > 3. Clean Stop All ROS (WSL)}: Shuts down all active ROS processes safely.
+    \end{itemize}
+    \item \textbf{Windows Batch Scripts}: \texttt{start\_ros.bat}, \texttt{start\_mission.bat}, and \texttt{stop\_ros.bat} provide standalone desktop execution.
+\end{enumerate}
+
+\begin{center}
+\textbf{Problems and Solutions}
+\end{center}
+
+\noindent\textbf{Table 3}\\
+\textit{Main Problems This Week}\\
+\begin{tabular}{p{7.2cm}p{7.8cm}}
+\toprule
+Problem & Solution \\
+\midrule
+Robot remained stationary and did not avoid dynamic obstacle when placed in aisle & Obstacle box had Y-offset lifted above the floor; LiDAR beam ($Y=0.49\text{ m}$) passed underneath. Grounded box to floor ($Y=0$) and increased height to $3.0\text{ m}$ (\texttt{ScenarioLoader.cs}). \\
+Robot trapped in infinite replanning loop ($2\text{ corners}, 0.2\text{ m}$) at shelf destination & Shelf leg blocked final goal within $0.10\text{ m}$. Added docking standoff arrival at $\le 0.32\text{ m}$ (\texttt{SUCCEEDED}) and preserved angular rate $v_{ang}$ during linear halts (\texttt{path\_follower.py}). \\
+Costmap inflation appeared delayed on RViz during robot transit & Planner only published costmap on explicit replan triggers. Added live 2~Hz background costmap publisher and early path obstruction replanning (\texttt{astar\_planner.py}). \\
+Robot flank clipped corner of dynamic box during curved bypass maneuver & Planar LiDAR only hit the front face (hollow 2D obstacle), and smoother cut corner. Added 3D footprint dilation, inflation floor $\ge 0.28\text{ m}$, and lateral flank clearance guard (\texttt{path\_tracker.py}). \\
+TCP port 10000 collision (\textit{Address already in use}) upon simulation restart & Lingering \texttt{ros\_tcp\_endpoint} processes in WSL. Automated process cleanup (\texttt{killall -9}) into the 1-click launch suite. \\
+\bottomrule
+\end{tabular}
+
+\begin{center}
+\textbf{Plan for Next Week}
+\end{center}
+
+Next week focuses on dynamic cross-traffic scenarios (Milestone M3) and multi-run evaluation:
+\begin{itemize}
+    \item \textbf{Dynamic Obstacle Scenarios S-04 and S-05}: Integrate moving NPC warehouse workers traversing aisle intersections using \texttt{NpcMover.cs}. Tune reactive yield-and-wait behaviors.
+    \item \textbf{Automated Evaluation Suite}: Execute $N = 20$ benchmark evaluation runs per scenario using \texttt{warehouse\_eval} to generate quantitative CSV reports (success rate, mission time, trajectory smoothness, zero collision verification).
+    \item \textbf{Category-Based Motion Profiles}: Verify dynamic switching of inflation radii and velocity limits for Fragile versus Standard cargo payloads.
+\end{itemize}
+
+\end{document}

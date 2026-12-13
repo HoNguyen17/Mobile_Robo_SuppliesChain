@@ -8,8 +8,11 @@ Start Unity (Play), then run `start_matrix.bat` (or this script inside WSL). The
   2. runs every (scenario, planner) cell as one `ab_batch.py` attempt with the seeded protocol (ADR-019), a per-cell
      timeout, and the planner order alternating from scenario to scenario;
   3. tops up invalid runs with fresh run indices until N valid runs exist or `--max-attempts` is used up, and logs every
-     invalid run with its reason in `invalid_runs.csv`;
-  4. can be stopped with Ctrl-C and continued with `--resume <dir>`;
+     invalid run with its reason in `invalid_runs.csv`. In a scenario that declares an `encounter` (block or skim) a run
+     counts only when a worker came within 1.5 m of the robot (the `encounter` column of `ab_run`), so the top-up goes on
+     until there are N runs with an encounter (ADR-022);
+  4. can be stopped with Ctrl-C and continued with `--resume <dir>`; `--box-arms` runs the three S-04 arms of ADR-023
+     (A seeded with the box isolated, B seeded with box=on, C the plain legacy S-04) instead of the scenario matrix;
   5. writes `matrix_report.md` (plus `ab_report.py` reports per scenario) when it ends.
 
 Never use start_ros.bat, stop_ros.bat or Unity menu 3 while it runs: they `killall python3`.
@@ -39,8 +42,10 @@ if SCRIPT_DIR not in sys.path:
 
 import ab_batch  # noqa: E402
 import ab_run  # noqa: E402
+import layout_check  # noqa: E402
 
-DEFAULT_SCENARIOS = ["S-00c", "S-04", "S-06", "S-07", "S-08"]
+DEFAULT_SCENARIOS = ["S-00c", "S-04", "S-06", "S-07", "S-08", "S-12"]  # the core tier of scenarios.yaml
+ALL_SCENARIOS = ["S-00c", "S-04", "S-06", "S-07", "S-07b", "S-08", "S-09", "S-10", "S-11", "S-12"]
 DEFAULT_PLANNERS = ["astar", "dstar"]
 DEFAULT_OUT_ROOT = "~/ab_matrix"
 STACK_START_S = 120.0   # roslaunch + Unity handshake + verification, per attempt (measured: about 2 min)
@@ -58,14 +63,28 @@ DRAFT_TIME_FACTOR = 1.3
 class Cell(NamedTuple):
     scenario: str
     planner: str
+    arm: str = ""   # "" in the scenario matrix; A, B or C in the S-04 box arms (ADR-023)
 
 
 def cell_key(cell: Cell) -> str:
-    return "%s|%s" % (cell.scenario, cell.planner)
+    return "%s|%s|%s" % (cell.scenario, cell.planner, cell.arm) if cell.arm else "%s|%s" % (cell.scenario, cell.planner)
 
 
 def cell_dirname(cell: Cell) -> str:
-    return "%s_%s" % (cell.scenario, cell.planner)
+    return "%s_%s_%s" % (cell.scenario, cell.planner, cell.arm) if cell.arm else "%s_%s" % (cell.scenario, cell.planner)
+
+
+def cell_label(cell: Cell) -> str:
+    return "%s/%s/arm %s" % (cell.scenario, cell.planner, cell.arm) if cell.arm else "%s/%s" % (cell.scenario, cell.planner)
+
+
+# The S-04 box experiment (ADR-023). A vs B is the effect of the draggable box, C vs B the effect of the protocol.
+BOX_ARM_SCENARIO = "S-04"
+BOX_ARMS = {
+    "A": "seeded, box isolated (the matrix protocol)",
+    "B": "seeded, box=on (the draggable red box stays in the scene)",
+    "C": "plain S-04 (the legacy protocol: no seed, box present, worker from the reset)",
+}
 
 
 def build_cells(scenarios: Sequence[str], planners: Sequence[str], alternate: bool = True) -> List[Cell]:
@@ -80,15 +99,30 @@ def build_cells(scenarios: Sequence[str], planners: Sequence[str], alternate: bo
     return cells
 
 
+def config_cells(config: Dict[str, Any]) -> List[Cell]:
+    """The cells of a matrix: scenarios x planners, or the three S-04 arms per planner with --box-arms."""
+    if config.get("box_arms"):
+        return [Cell(BOX_ARM_SCENARIO, planner, arm) for planner in config["planners"] for arm in sorted(BOX_ARMS)]
+    return build_cells(config["scenarios"], config["planners"], config.get("alternate", True))
+
+
 def estimate_seconds(n_cells: int, repeats: int) -> float:
     return n_cells * (STACK_START_S + repeats * RUN_S * RETRY_ALLOWANCE)
 
 
+TIMEOUT_SLACK = 1.3   # the runs may take 30 % longer than their worst case at sim speed 1.0 (a slower simulation)
+
+
 def cell_timeout_s(repeats: int, leg_timeout_s: float, override: Optional[float] = None) -> float:
-    """Wall-clock limit of one attempt: stack start, plus every run at its worst case, plus slack."""
+    """Wall-clock limit of one attempt: stack start, plus every run at its worst case, plus 30 % for a slow simulation."""
     if override is not None:
         return float(override)
-    return STACK_START_S + 120.0 + repeats * (leg_timeout_s + SETTLE_S + 15.0)
+    return STACK_START_S + 120.0 + TIMEOUT_SLACK * repeats * (leg_timeout_s + SETTLE_S + 15.0)
+
+
+def counted_attempts(attempts: Sequence[Dict[str, Any]]) -> int:
+    """Attempts that use up the per-cell budget: not those whose stack never started, nor those stopped by an interrupt."""
+    return sum(1 for a in attempts if not a.get("stack_failed") and not a.get("interrupted"))
 
 
 # ---------------- reading what the attempts wrote ----------------
@@ -137,14 +171,34 @@ def count_valid(rows: Sequence[Dict[str, Any]]) -> int:
     return len({_int(r.get("run_index")) for r in rows if is_valid_row(r)})
 
 
-def next_attempt_plan(rows: Sequence[Dict[str, Any]], target_n: int) -> Optional[Tuple[int, int]]:
-    """(first_index, repeats) of the next attempt, or None when the cell has N valid runs.
-    A top-up uses fresh indices (so fresh seeds) after the highest index used so far."""
-    missing = target_n - count_valid(rows)
+def has_encounter(row: Dict[str, Any]) -> bool:
+    """The run had a worker within 1.5 m of the robot (ADR-022, ADR-038)."""
+    return _int(row.get("encounter")) == 1
+
+
+def count_counted(rows: Sequence[Dict[str, Any]], need_encounter: bool = False) -> int:
+    """Runs that count towards N: valid and, in a cell that needs an encounter, with one."""
+    return len({_int(r.get("run_index")) for r in rows if is_valid_row(r) and (not need_encounter or has_encounter(r))})
+
+
+MIN_ENCOUNTER_RATE = 0.5  # a top-up asks for missing / max(this, the rate seen so far) runs
+
+
+def next_attempt_plan(rows: Sequence[Dict[str, Any]], target_n: int, need_encounter: bool = False) -> Optional[Tuple[int, int]]:
+    """(first_index, repeats) of the next attempt, or None when the cell has N counted runs.
+    A top-up uses fresh indices (so fresh seeds) after the highest index used so far. When encounters are needed, it asks
+    for more runs than are missing, by the share of valid runs that had an encounter so far (at least half of them do)."""
+    missing = target_n - count_counted(rows, need_encounter)
     if missing <= 0:
         return None
     used = [i for i in (_int(r.get("run_index")) for r in rows) if i is not None]
-    return (max(used) + 1 if used else 1), missing
+    repeats = missing
+    if need_encounter:
+        valid = [r for r in rows if is_valid_row(r)]
+        if valid:
+            rate = max(MIN_ENCOUNTER_RATE, sum(1 for r in valid if has_encounter(r)) / float(len(valid)))
+            repeats = int(math.ceil(missing / rate))
+    return (max(used) + 1 if used else 1), repeats
 
 
 # ---------------- preflight ----------------
@@ -185,6 +239,26 @@ STRAY_PATTERN = re.compile(
     r"(roslaunch|rosmaster|roscore|rosout|default_server_endpoint|astar_planner|dstar_planner|path_follower|mission_node"
     r"|ab_run\.py|ab_batch\.py|ab_matrix\.py|rviz|nav_ws|turtlebot|warehouse)"
 )
+
+
+def ancestor_pids(pid: Optional[int] = None) -> List[int]:
+    """This process and every parent up to init (from /proc), so a wrapper such as run_all.py or the bash of a .bat is not
+    taken for a stray benchmark process."""
+    out = []  # type: List[int]
+    cur = os.getpid() if pid is None else pid
+    for _ in range(64):
+        if cur <= 1 or cur in out:
+            break
+        out.append(cur)
+        try:
+            with open("/proc/%d/stat" % cur, "r", encoding="utf-8") as f:
+                stat = f.read()
+            cur = int(stat[stat.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    if os.getppid() not in out:
+        out.append(os.getppid())
+    return out
 
 
 def find_stray_processes(ps_lines: Sequence[str], own_pids: Sequence[int]) -> List[str]:
@@ -229,11 +303,11 @@ def run_preflight(
 ) -> List[Check]:
     """The checklist. FAIL stops the matrix (unless --force), WARN is shown, INFO lists the manual steps."""
     checks = []  # type: List[Check]
-    est = estimate_seconds(len(build_cells(config["scenarios"], config["planners"])), config["repeats"])
+    est = estimate_seconds(len(config_cells(config)), config["repeats"])
     est_min = est / 60.0
     finish = datetime.datetime.now() + datetime.timedelta(seconds=est)
     checks.append(Check("Estimated time", "INFO", "about %.0f min (%.1f h) for %d cells x N=%d, until about %s" % (
-        est_min, est_min / 60.0, len(build_cells(config["scenarios"], config["planners"])), config["repeats"],
+        est_min, est_min / 60.0, len(config_cells(config)), config["repeats"],
         finish.strftime("%H:%M"))))
 
     # 1. WSL
@@ -248,7 +322,7 @@ def run_preflight(
 
     # 2. stray processes and a ROS master
     rc, out = shell(["ps", "-eo", "pid=,args="])
-    pids = list(own_pids) if own_pids is not None else [os.getpid(), os.getppid()]
+    pids = list(own_pids) if own_pids is not None else ancestor_pids()
     stray = find_stray_processes(out.splitlines(), pids) if rc == 0 else []
     if rc != 0:
         checks.append(Check("Stray processes", "WARN", "could not list processes"))
@@ -297,6 +371,9 @@ def run_preflight(
         checks.append(Check("Sleep on AC", "WARN", "could not read the sleep timeout: set Sleep to Never while plugged in"))
     elif sleep[0] == 0:
         checks.append(Check("Sleep on AC", "PASS", "never"))
+    elif config.get("held_awake"):
+        checks.append(Check("Sleep on AC", "PASS", "the PC sleeps after %.0f min on AC, but run_all holds it awake while it "
+                            "runs (SetThreadExecutionState; no setting is changed)" % (sleep[0] / 60.0)))
     elif sleep[0] < est:
         checks.append(Check("Sleep on AC", "FAIL", "the PC sleeps after %.0f min on AC but the matrix needs about %.0f min: "
                             "Settings > System > Power > Sleep = Never" % (sleep[0] / 60.0, est_min)))
@@ -314,8 +391,9 @@ def run_preflight(
         problems = scenario_check()
         checks.append(Check("Scenario files", "FAIL" if problems else "PASS",
                             "; ".join(problems) if problems else "scenarios.yaml is valid and scenarios.json is up to date"))
+    notes = config.get("layout_notes", {})
     for name in config.get("unchecked_layouts", []):
-        checks.append(Check("Layout " + name, "WARN", "layout_checked is false: workers may start inside a rack (step U3)"))
+        checks.append(Check("Layout " + name, "WARN", notes.get(name, "not verified by layout_check.py: workers may start inside a rack")))
 
     checks.append(Check("Unity (manual)", "INFO",
                         "Play is pressed and the Console has no red errors; the U1 compile and EditMode tests passed once "
@@ -359,8 +437,11 @@ def _median(values: Sequence[float]) -> Optional[float]:
     return statistics.median(values) if values else None
 
 
-def summarize_cell(rows: Sequence[Dict[str, Any]], target_n: int) -> Dict[str, Any]:
-    valid = [r for r in rows if is_valid_row(r)]
+def summarize_cell(rows: Sequence[Dict[str, Any]], target_n: int, need_encounter: bool = False) -> Dict[str, Any]:
+    """Statistics of a cell. With need_encounter the statistics are those of the runs with an encounter: a run in which no
+    worker came near says nothing about avoidance (and would only raise the success rate)."""
+    valid_all = [r for r in rows if is_valid_row(r)]
+    valid = [r for r in valid_all if not need_encounter or has_encounter(r)]
     invalid = [r for r in rows if not is_valid_row(r)]
     succeeded = [r for r in valid if str(r.get("outcome", "")).strip().lower() == "succeeded"]
     gaps = [g for g in (_float(r.get("npc_min_gap_m")) for r in valid) if g is not None]
@@ -369,6 +450,9 @@ def summarize_cell(rows: Sequence[Dict[str, Any]], target_n: int) -> Dict[str, A
     coll_npc = [_int(r.get("collisions_npc")) or 0 for r in valid]
     return {
         "planned": target_n,
+        "valid_all": len(valid_all),
+        "no_encounter": len(valid_all) - len(valid),
+        "encounters": sum(1 for r in valid_all if has_encounter(r)),
         "valid": len(valid),
         "invalid": len(invalid),
         "succeeded": len(succeeded),
@@ -389,6 +473,11 @@ def summarize_cell(rows: Sequence[Dict[str, Any]], target_n: int) -> Dict[str, A
         "early_replans_median": _median([v for v in (_float(r.get("early_replans")) for r in valid) if v is not None]),
         "stops_median": _median([v for v in (_float(r.get("stops")) for r in valid) if v is not None]),
         "path_ratio_median": _median([v for v in (_float(r.get("path_ratio")) for r in succeeded) if v is not None]),
+        # ADR-021: runs whose start pose saw lidar hits that are not on the map. Flagged, never discarded.
+        "env_measured": sum(1 for r in rows if _int(r.get("env_dirty")) in (0, 1)),
+        "env_dirty_runs": sum(1 for r in rows if _int(r.get("env_dirty")) == 1),
+        "env_kept_median": _median([v for v in (_float(r.get("env_kept_median")) for r in rows) if v is not None]),
+        "env_dirty": any(_int(r.get("env_dirty")) == 1 for r in rows),
     }
 
 
@@ -421,8 +510,10 @@ def build_report(
     invalid_log: Sequence[Dict[str, Any]],
 ) -> str:
     """The Markdown summary of a matrix. Pure: everything comes in as data."""
-    cells = build_cells(config["scenarios"], config["planners"], config.get("alternate", True))
-    summ = {cell_key(c): summarize_cell(cell_rows.get(cell_key(c), []), config["repeats"]) for c in cells}
+    cells = config_cells(config)
+    need = config.get("encounter_required", {})
+    summ = {cell_key(c): summarize_cell(cell_rows.get(cell_key(c), []), config["repeats"], arm_needs_encounter(c, need))
+            for c in cells}
     out = []  # type: List[str]
     out.append("# Benchmark matrix report")
     out.append("")
@@ -435,28 +526,42 @@ def build_report(
         out.append("> **The matrix stopped early:** %s" % state["aborted"])
         out.append("")
     if incomplete:
-        out.append("> **Incomplete cells (fewer than N valid runs):** " + ", ".join(
-            "%s/%s (%d of %d)" % (c.scenario, c.planner, summ[cell_key(c)]["valid"], config["repeats"]) for c in incomplete))
+        out.append("> **Incomplete cells (fewer than N valid runs, with an encounter where the scenario has one):** " + ", ".join(
+            "%s (%d of %d%s)" % (cell_label(c), summ[cell_key(c)]["valid"], config["repeats"],
+                                    ", %d more valid run(s) had no encounter" % summ[cell_key(c)]["no_encounter"]
+                                    if summ[cell_key(c)]["no_encounter"] else "") for c in incomplete))
         out.append("")
     unchecked = config.get("unchecked_layouts", [])
     if unchecked:
-        out.append("> **Layout not checked in Unity (U3):** %s. Worker geometry is unverified for these scenarios." % ", ".join(unchecked))
+        out.append("> **Layout not verified by `layout_check.py`:** %s. Worker geometry is unverified for these scenarios." % ", ".join(unchecked))
+        out.append("")
+    dirty = [c for c in cells if summ[cell_key(c)]["env_dirty"]]
+    if dirty:
+        out.append("> **`env_dirty` cells (lidar hits at the start pose that are not on the map, ADR-021):** " + ", ".join(
+            "%s (%d of %d runs, median %s hits)" % (cell_label(c), summ[cell_key(c)]["env_dirty_runs"],
+                                                      summ[cell_key(c)]["env_measured"], _fmt(summ[cell_key(c)]["env_kept_median"], 1))
+            for c in dirty) + ". The data is kept; read these cells with the fingerprints in `meta_*.json` in mind.")
         out.append("")
 
     out.append("## Results per cell")
     out.append("")
     out.append("| Scenario | Planner | Valid / N | Invalid | Success | Runs with collision | Worker collisions | Worker gap min / median (m) | "
-               "Time to goal median [min, max] (s) | Early replans (median) | Timeouts |")
-    out.append("|---|---|---|---|---|---|---|---|---|---|---|")
+               "Time to goal median [min, max] (s) | Early replans (median) | Timeouts | Env dirty runs | Without encounter |")
+    out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for c in cells:
         s = summ[cell_key(c)]
         rate = "—" if s["success_rate"] is None else "%d/%d (%.0f%%)" % (s["succeeded"], s["valid"], 100 * s["success_rate"])
         tmm = "—" if s["time_median"] is None else "%.1f [%.1f, %.1f]" % (s["time_median"], s["time_min"], s["time_max"])
-        out.append("| %s | %s | %d / %d | %d | %s | %d | %d | %s / %s | %s | %s | %d |" % (
-            c.scenario, c.planner, s["valid"], config["repeats"], s["invalid"], rate, s["runs_with_collision"],
-            s["collisions_npc"], _fmt(s["gap_min"]), _fmt(s["gap_median"]), tmm, _fmt(s["early_replans_median"], 1), s["timeouts"]))
+        env = "—" if not s["env_measured"] else "%d / %d" % (s["env_dirty_runs"], s["env_measured"])
+        noenc = "%d of %d" % (s["no_encounter"], s["valid_all"]) if arm_needs_encounter(c, need) else "n/a"
+        out.append("| %s | %s | %d / %d | %d | %s | %d | %d | %s / %s | %s | %s | %d | %s | %s |" % (
+            c.scenario + (" arm " + c.arm if c.arm else ""), c.planner, s["valid"], config["repeats"], s["invalid"], rate, s["runs_with_collision"],
+            s["collisions_npc"], _fmt(s["gap_min"]), _fmt(s["gap_median"]), tmm, _fmt(s["early_replans_median"], 1), s["timeouts"], env,
+            noenc))
     out.append("")
 
+    if config.get("box_arms"):
+        out.extend(arm_report_lines(config, cell_rows))
     out.append("## Draft rule flags (ADR-020, thresholds NOT approved)")
     out.append("")
     out.append("A cell is listed when it trips a draft rule: success < %.0f %%, any worker collision, worker gap < %.2f m in "
@@ -470,7 +575,7 @@ def build_report(
         flags = draft_flags(c.scenario, c.planner, summ[cell_key(c)], control)
         if flags and c.scenario != "S-00c":
             any_flag = True
-            out.append("- **%s / %s:** %s" % (c.scenario, c.planner, "; ".join(flags)))
+            out.append("- **%s / %s%s:** %s" % (c.scenario, c.planner, " / arm " + c.arm if c.arm else "", "; ".join(flags)))
     if not any_flag:
         out.append("- No cell trips a draft rule.")
     out.append("")
@@ -493,8 +598,8 @@ def build_report(
     out.append("|---|---|---|---|---|---|")
     for c in cells:
         for a in state.get("attempts", {}).get(cell_key(c), []):
-            out.append("| %s/%s | %d | %s, %s | %s | %s | %s |" % (
-                c.scenario, c.planner, a.get("attempt", 0), a.get("first_index"), a.get("repeats"), a.get("exit_code"),
+            out.append("| %s | %d | %s, %s | %s | %s | %s |" % (
+                cell_label(c), a.get("attempt", 0), a.get("first_index"), a.get("repeats"), a.get("exit_code"),
                 "yes" if a.get("timed_out") else "no", "yes" if a.get("stack_failed") else "no"))
     out.append("")
     out.append("## Protocol")
@@ -505,6 +610,100 @@ def build_report(
                    config.get("seed_base"), "" if config.get("alternate", True) else " (alternation was OFF)"))
     out.append("")
     return "\n".join(out)
+
+
+# ---------------- the S-04 box arms (ADR-023) ----------------
+
+def arm_needs_encounter(cell: Cell, encounter_required: Dict[str, bool]) -> bool:
+    """Arm C is the plain legacy protocol: Unity does not publish worker poses for it, so it has no `encounter` to count."""
+    return bool(encounter_required.get(cell.scenario)) and cell.arm != "C"
+
+
+# (CSV column, label, digits, only runs that succeeded). Counted runs: valid ones, with an encounter in the arms A and B.
+ARM_METRICS = [
+    ("sim_time_to_goal_s", "Time to goal (s)", 2, True),
+    ("driven_m", "Driven distance (m)", 3, True),
+    ("path_ratio", "Path ratio", 3, True),
+    ("early_replans", "Early replans", 2, False),
+    ("plans", "Plans per run", 2, False),
+    ("path_switches", "Path switches", 2, False),
+    ("stops", "Stops", 2, False),
+    ("heading_osc", "Heading oscillations", 2, False),
+    ("min_clearance_m", "Min clearance (m)", 3, False),
+    ("npc_min_gap_m", "Worker gap (m)", 3, False),
+    ("max_xte_m", "Max cross-track error (m)", 3, True),
+    ("mean_xte_m", "Mean cross-track error (m)", 3, True),
+]
+
+
+def arm_samples(rows: Sequence[Dict[str, Any]], need_encounter: bool, column: str, succeeded_only: bool) -> List[float]:
+    out = []  # type: List[float]
+    for r in rows:
+        if not is_valid_row(r) or (need_encounter and not has_encounter(r)):
+            continue
+        if succeeded_only and str(r.get("outcome", "")).strip().lower() != "succeeded":
+            continue
+        v = _float(r.get(column))
+        if v is not None:
+            out.append(v)
+    return out
+
+
+def arm_comparison(arm_rows: Dict[str, Sequence[Dict[str, Any]]], need: Dict[str, bool]) -> List[Dict[str, Any]]:
+    """Per metric: the mean of each arm and the exact permutation-test p of A vs B and C vs B (ab_report.permutation_test_means)."""
+    import ab_report
+    rows = []  # type: List[Dict[str, Any]]
+    for column, label, digits, succeeded_only in ARM_METRICS:
+        samples = {arm: arm_samples(arm_rows.get(arm, []), bool(need.get(arm)), column, succeeded_only) for arm in sorted(BOX_ARMS)}
+        rows.append({
+            "metric": label, "digits": digits,
+            "n": {arm: len(v) for arm, v in samples.items()},
+            "mean": {arm: (sum(v) / len(v) if v else None) for arm, v in samples.items()},
+            "p_a_b": ab_report.permutation_test_means(samples["A"], samples["B"]),
+            "p_c_b": ab_report.permutation_test_means(samples["C"], samples["B"]),
+        })
+    return rows
+
+
+def arm_report_lines(config: Dict[str, Any], cell_rows: Dict[str, Sequence[Dict[str, Any]]]) -> List[str]:
+    import ab_report
+    planners = config["planners"]
+    out = ["## S-04 arms: the box effect and the protocol effect (ADR-023)", ""]
+    for a, text in sorted(BOX_ARMS.items()):
+        out.append("- **Arm %s:** %s" % (a, text))
+    out.append("")
+    out.append("**A vs B** is the effect of the draggable red box (same seeds, same worker timing, only the box differs). **C vs B** is "
+               "the effect of the protocol (the legacy reset, whose worker starts at the reset and whose start time never varies, "
+               "against the seeded one, with the box present in both). p is the exact two-sided permutation test on the difference "
+               "of means (`ab_report.permutation_test_means`); it is shown without any correction for the number of rows, and with "
+               "n this small only a large effect can reach a small p. Statistics are those of the counted runs: valid runs, with an "
+               "encounter in arms A and B; time, distance, path ratio and cross-track error use the runs that succeeded.")
+    out.append("")
+    for planner in planners:
+        arm_rows = {a: cell_rows.get(cell_key(Cell(BOX_ARM_SCENARIO, planner, a)), []) for a in sorted(BOX_ARMS)}
+        need = {a: arm_needs_encounter(Cell(BOX_ARM_SCENARIO, planner, a), config.get("encounter_required", {})) for a in sorted(BOX_ARMS)}
+        table = arm_comparison(arm_rows, need)
+        n = table[0]["n"] if table else {}
+        out.append("### %s" % planner)
+        out.append("")
+        out.append("| Metric | A (n runs) | B | C | p (A vs B) | p (C vs B) |")
+        out.append("|---|---|---|---|---|---|")
+        for row in table:
+            cols = []
+            for a in sorted(BOX_ARMS):
+                m = row["mean"][a]
+                cols.append("—" if m is None else "%.*f (n=%d)" % (row["digits"], m, row["n"][a]))
+            out.append("| %s | %s | %s | %s | %s | %s |" % (row["metric"], cols[0], cols[1], cols[2],
+                                                          ab_report.format_p_value(row["p_a_b"]), ab_report.format_p_value(row["p_c_b"])))
+        succ = []
+        for a in sorted(BOX_ARMS):
+            s = summarize_cell(arm_rows[a], config["repeats"], need[a])
+            succ.append("%s: %d/%d succeeded, %d with a collision, %d worker collision(s)" % (
+                a, s["succeeded"], s["valid"], s["runs_with_collision"], s["collisions_npc"]))
+        out.append("")
+        out.append("Outcomes: " + "; ".join(succ) + ".")
+        out.append("")
+    return out
 
 
 # ---------------- the matrix ----------------
@@ -525,7 +724,7 @@ class Matrix:
         self.active_pid = None  # type: Optional[int]
         self.logger = None  # type: Optional[ab_batch.TeeLogger]
         self.state = self._load_state()
-        self.cells = build_cells(config["scenarios"], config["planners"], config.get("alternate", True))
+        self.cells = config_cells(config)
 
     # -- files --
     def path(self, *parts: str) -> str:
@@ -560,16 +759,32 @@ class Matrix:
     def rows(self, cell: Cell) -> List[Dict[str, Any]]:
         return read_cell_rows(self.cell_dir(cell), cell.planner)
 
+    def needs_encounter(self, cell: Cell) -> bool:
+        return arm_needs_encounter(cell, self.config.get("encounter_required", {}))
+
     # -- one attempt --
     def _attempt_cmd(self, cell: Cell, attempt_dir: str, first_index: int, repeats: int) -> List[str]:
         goal = self.goals.get(cell.scenario, (-3.75, -3.13))
         cmd = [sys.executable, self.ab_batch_path, "--planner", cell.planner, "--scenario", cell.scenario,
                "--goal", str(goal[0]), str(goal[1]), "--repeats", str(repeats),
                "--settle", str(SETTLE_S), "--timeout", str(self.leg_timeouts.get(cell.scenario, 90.0)),
-               "--out", attempt_dir, "--seed-base", str(self.config["seed_base"]),
-               "--first-index", str(first_index), "--no-report"]
+               "--out", attempt_dir, "--first-index", str(first_index), "--no-report"]
+        if cell.arm != "C":   # arm C is the plain legacy protocol: no seed, the bare scenario ID
+            cmd += ["--seed-base", str(self.config["seed_base"])]
+        if cell.arm == "B":
+            cmd.append("--box")
+        if self.config.get("mix") and cell.arm != "C":
+            cmd += ["--mix", str(self.config["mix"])]   # ADR-065; a matrix runs one mix
         if self.config.get("dry"):
             cmd.append("--dry")
+        if self.config.get("strict_fingerprint"):
+            cmd.append("--strict-fingerprint")
+        if self.config.get("interaction", "rules") != "rules":
+            cmd += ["--interaction", str(self.config["interaction"])]   # ADR-044; a matrix runs one interaction
+        if self.config.get("manoeuvre_weights"):
+            cmd += ["--manoeuvre-weights", str(self.config["manoeuvre_weights"])]   # ADR-061; one table per matrix
+        if self.config.get("manoeuvre_commit"):
+            cmd += ["--manoeuvre-commit", str(self.config["manoeuvre_commit"])]     # ADR-064; one per matrix
         return cmd
 
     def _wait_for(self, proc: Any, timeout_s: float) -> Tuple[Optional[int], bool]:
@@ -603,12 +818,14 @@ class Matrix:
         last_stack_failed = False
         while not self.interrupted:
             rows = self.rows(cell)
-            plan = next_attempt_plan(rows, n_target)
+            need = self.needs_encounter(cell)
+            plan = next_attempt_plan(rows, n_target, need)
             if plan is None:
                 break
-            if len(attempts) >= self.config["max_attempts"]:
-                self.log("%s: %d of %d valid runs after %d attempts: giving up on this cell" % (
-                    key, count_valid(rows), n_target, len(attempts)))
+            used = counted_attempts(attempts)
+            if used >= self.config["max_attempts"]:
+                self.log("%s: %d of %d %sruns after %d attempts: giving up on this cell" % (
+                    key, count_counted(rows, need), n_target, "valid runs with an encounter " if need else "valid ", used))
                 break
             first_index, repeats = plan
             attempt_no = len(attempts) + 1
@@ -641,8 +858,11 @@ class Matrix:
                 self.interrupted = True
                 return False
             last_stack_failed = stack_failed
-            self.log("%s: attempt %d done: exit %s, %d valid of %d runs so far%s" % (
-                key, attempt_no, code, count_valid(self.rows(cell)), n_target, ", STACK FAILED" if stack_failed else ""))
+            self.log("%s: attempt %d done: exit %s, %d of %d %sruns so far%s" % (
+                key, attempt_no, code, count_counted(self.rows(cell), need), n_target,
+                "valid runs with an encounter " if need else "valid ", ", STACK FAILED" if stack_failed else ""))
+            if stack_failed:
+                break   # a stack that did not start says nothing about the cell: move on (it does not use up an attempt)
             if self.config.get("dry"):
                 break
         return not last_stack_failed
@@ -657,13 +877,13 @@ class Matrix:
                 w.writerow(["scenario", "planner", "attempt", "run_index", "seed", "reason", "session"])
             for r in rows:
                 if not is_valid_row(r):
-                    w.writerow([cell.scenario, cell.planner, attempt_no, r.get("run_index"), r.get("seed"),
+                    w.writerow([cell.scenario + (" arm " + cell.arm if cell.arm else ""), cell.planner, attempt_no, r.get("run_index"), r.get("seed"),
                                 r.get("invalid_reason") or "unspecified", r.get("_session")])
             if stack_failed:
-                w.writerow([cell.scenario, cell.planner, attempt_no, "", "", "attempt produced no runs (ab_batch exit %s%s)" % (
+                w.writerow([cell.scenario + (" arm " + cell.arm if cell.arm else ""), cell.planner, attempt_no, "", "", "attempt produced no runs (ab_batch exit %s%s)" % (
                     code, ", timed out" if timed_out else ""), ""])
             elif timed_out:
-                w.writerow([cell.scenario, cell.planner, attempt_no, "", "", "cell timeout: the attempt was stopped", ""])
+                w.writerow([cell.scenario + (" arm " + cell.arm if cell.arm else ""), cell.planner, attempt_no, "", "", "cell timeout: the attempt was stopped", ""])
 
     def read_invalid_log(self) -> List[Dict[str, Any]]:
         try:
@@ -694,15 +914,30 @@ class Matrix:
         finally:
             if self.logger:
                 self.logger.close()
-        complete = all(count_valid(self.rows(c)) >= self.config["repeats"] for c in self.cells)
+        complete = all(count_counted(self.rows(c), self.needs_encounter(c)) >= self.config["repeats"] for c in self.cells)
         if self.state.get("aborted") or self.interrupted:
             return 1
         return 0 if complete else 2
 
+    @staticmethod
+    def _write_csv(path: str, rows: Sequence[Dict[str, Any]]) -> None:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=ab_run.CSV_COLUMNS, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+
     def finalize(self) -> None:
         """Merged CSVs, ab_report per scenario, matrix_report.md."""
         cell_rows = {cell_key(c): self.rows(c) for c in self.cells}
-        for scenario in self.config["scenarios"]:
+        if self.config.get("box_arms"):
+            for c in self.cells:   # no ab_report: the matrix report holds the arm comparison
+                rows = sorted(cell_rows[cell_key(c)], key=lambda r: _int(r.get("run_index")) or 0)
+                self._write_csv(self.path("data_all", c.scenario, "%s_arm%s_runs.csv" % (c.planner, c.arm)), rows)
+                if self.needs_encounter(c):
+                    rows = [r for r in rows if not is_valid_row(r) or has_encounter(r)]
+                self._write_csv(self.path("data", c.scenario, "%s_arm%s_runs.csv" % (c.planner, c.arm)), rows)
+        for scenario in ([] if self.config.get("box_arms") else self.config["scenarios"]):
             csvs = []
             for planner in self.config["planners"]:
                 rows = cell_rows.get(cell_key(Cell(scenario, planner)), [])
@@ -711,10 +946,11 @@ class Matrix:
                 path = self.path("data", scenario, "%s_runs.csv" % planner)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 rows = sorted(rows, key=lambda r: _int(r.get("run_index")) or 0)
-                with open(path, "w", encoding="utf-8", newline="") as f:
-                    w = csv.DictWriter(f, fieldnames=ab_run.CSV_COLUMNS, extrasaction="ignore")
-                    w.writeheader()
-                    w.writerows(rows)
+                if self.needs_encounter(Cell(scenario, planner)):
+                    # data_all/ keeps every run; data/ (what ab_report analyses) only the runs with an encounter (ADR-022)
+                    self._write_csv(self.path("data_all", scenario, "%s_runs.csv" % planner), rows)
+                    rows = [r for r in rows if not is_valid_row(r) or has_encounter(r)]
+                self._write_csv(path, rows)
                 csvs.append(path)
             if csvs and not self.config.get("dry"):
                 report_dir = self.path("report", scenario)
@@ -739,10 +975,13 @@ class Matrix:
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Unattended benchmark matrix: scenarios x planners x N (ADR-020)")
     p.add_argument("--scenarios", default=",".join(DEFAULT_SCENARIOS), help="Comma separated (default: %s)" % ",".join(DEFAULT_SCENARIOS))
-    p.add_argument("--planners", default=",".join(DEFAULT_PLANNERS), help="Comma separated (default: astar,dstar)")
-    p.add_argument("--repeats", type=int, default=20, help="Valid runs wanted per cell (default: 20)")
+    p.add_argument("--planners", default=None, help="Comma separated (default: astar,dstar; with --box-arms: astar)")
+    p.add_argument("--repeats", type=int, default=None, help="Valid runs wanted per cell (default: 20; with --box-arms: 10)")
+    p.add_argument("--box-arms", action="store_true", help="Run only the three S-04 arms of ADR-023 (A seeded with the box isolated, "
+                   "B seeded with box=on, C plain S-04) and a permutation-test table A vs B, C vs B in the report")
     p.add_argument("--seed-base", type=int, default=1000, help="Run k of every cell uses seed base + k (default: 1000)")
-    p.add_argument("--max-attempts", type=int, default=3, help="Attempts per cell, the first plus top-ups of invalid runs (default: 3)")
+    p.add_argument("--max-attempts", type=int, default=4, help="Attempts per cell, the first plus top-ups of invalid runs and of "
+                   "runs without an encounter (default: 4)")
     p.add_argument("--cell-timeout-s", type=float, default=None, help="Wall-clock limit of one attempt (default: computed from N)")
     p.add_argument("--no-alternate", action="store_true", help="Do not rotate the planner order between scenarios")
     p.add_argument("--out", default=DEFAULT_OUT_ROOT, help="Root of the matrix directories (default: ~/ab_matrix)")
@@ -751,7 +990,36 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--preflight-only", action="store_true", help="Print the checklist and exit")
     p.add_argument("--force", action="store_true", help="Start although the preflight has FAILs")
     p.add_argument("--stop", action="store_true", help="Ask the running matrix in --resume DIR to stop (SIGINT)")
-    return p.parse_args(argv)
+    p.add_argument("--interaction", choices=["rules", "manoeuvre"], default="rules",
+                   help="How people are passed in every cell: rules (ADR-042, default) or manoeuvre (ADR-044)")
+    p.add_argument("--manoeuvre-weights", default="", metavar="FILE",
+                   help="With --interaction manoeuvre, the weight table of every cell (ADR-061); empty: the hand table")
+    p.add_argument("--manoeuvre-commit", default="", metavar="PARTS",
+                   help="With --interaction manoeuvre, the commitment parts of every cell (ADR-064), e.g. "
+                        "hold,side,pivot,release; empty: none")
+    p.add_argument("--mix", choices=["realistic", "stress", "blind"], default=None,
+                   help="Workers who see the robot in every cell (ADR-065): each worker's class is drawn from the seed; "
+                        "default: none, every worker walks its script")
+    p.add_argument("--strict", action="store_true", help="A run whose start pose sees lidar hits that are not on the map is "
+                   "invalid (ADR-021; default: it is flagged env_dirty and kept)")
+    p.add_argument("--dir", default=None, metavar="DIR",
+                   help="Put a new matrix exactly in DIR (run_all.py uses it); when DIR already holds a matrix, resume it")
+    p.add_argument("--held-awake", action="store_true",
+                   help="The caller keeps Windows awake (run_all.py): a short sleep timeout is then not a preflight FAIL")
+    p.add_argument("--layout-report", default=layout_check.DEFAULT_REPORT, metavar="FILE",
+                   help="layout_report.json written by layout_check.py (default: %s)" % layout_check.DEFAULT_REPORT)
+    args = p.parse_args(argv)
+    if args.manoeuvre_weights and args.interaction != "manoeuvre":
+        p.error("--manoeuvre-weights acts only with --interaction manoeuvre")
+    if args.manoeuvre_commit and args.interaction != "manoeuvre":
+        p.error("--manoeuvre-commit acts only with --interaction manoeuvre")
+    if args.mix and args.box_arms:
+        p.error("--mix does not go with --box-arms (the S-04 arms of ADR-023 compare the box, not the workers)")
+    if args.planners is None:
+        args.planners = "astar" if args.box_arms else ",".join(DEFAULT_PLANNERS)
+    if args.repeats is None:
+        args.repeats = 10 if args.box_arms else 20
+    return args
 
 
 def _sha256(path: str) -> Optional[str]:
@@ -763,23 +1031,31 @@ def _sha256(path: str) -> Optional[str]:
 
 
 def new_config(args: argparse.Namespace, spec_module: Any, runner: Any) -> Dict[str, Any]:
-    scenarios = [s.strip() for s in args.scenarios.split(",") if s.strip()]
+    scenarios = [BOX_ARM_SCENARIO] if args.box_arms else [s.strip() for s in args.scenarios.split(",") if s.strip()]
     planners = [p.strip().lower() for p in args.planners.split(",") if p.strip()]
     for p in planners:
         if p not in ("astar", "dstar"):
             raise ValueError("unknown planner %s" % p)
     cfg = spec_module.load_config()
-    unchecked = []  # type: List[str]
     for s in scenarios:
         if not spec_module.is_spec_scenario(cfg, s):
             raise ValueError("scenario %s is not a spec-driven scenario of scenarios.yaml (no workers: list)" % s)
-        if not cfg["scenarios"][s].get("layout_checked", False):
-            unchecked.append(s)
+    # layout_checked is a computed result (ADR-021): the report of layout_check.py, valid for this scenarios.yaml
+    layout = layout_check.layout_status(layout_check.load_report(args.layout_report), scenarios, _sha256(spec_module.DEFAULT_YAML))
+    unchecked = [s for s in scenarios if layout[s][0] != "OK"]
+    layout_notes = {s: layout[s][1] for s in unchecked}
     status = runner.git_status_short(timeout=60.0) if hasattr(runner, "git_status_short") else ""
     return {
         "scenarios": scenarios, "planners": planners, "repeats": 3 if args.dry else args.repeats, "seed_base": args.seed_base,
         "max_attempts": 1 if args.dry else args.max_attempts, "cell_timeout_s": args.cell_timeout_s,
-        "alternate": not args.no_alternate, "dry": bool(args.dry), "unchecked_layouts": unchecked,
+        "alternate": not args.no_alternate, "dry": bool(args.dry), "unchecked_layouts": unchecked, "layout_notes": layout_notes,
+        "strict_fingerprint": bool(args.strict), "box_arms": bool(args.box_arms),
+        "interaction": str(getattr(args, "interaction", "rules")),
+        "manoeuvre_weights": str(getattr(args, "manoeuvre_weights", "") or ""),
+        "manoeuvre_commit": str(getattr(args, "manoeuvre_commit", "") or ""),
+        "mix": str(getattr(args, "mix", None) or ""),   # ADR-065; empty: scripted workers
+        "encounter_required": {s: cfg["scenarios"][s].get("encounter") in ("block", "skim") for s in scenarios},
+        "layout_report": os.path.expanduser(args.layout_report),
         "created": datetime.datetime.now().isoformat(timespec="seconds"),
         "git_commit": runner.git_commit_hash(timeout=60.0) if hasattr(runner, "git_commit_hash") else "",
         "git_dirty": bool(str(status).strip()) and "unavailable" not in str(status).lower(),
@@ -807,6 +1083,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     out_root = os.path.expanduser(args.out)
+    if args.dir and os.path.exists(os.path.join(os.path.expanduser(args.dir), "matrix_config.json")):
+        args.resume = args.dir
     if args.resume:
         out_dir = os.path.expanduser(args.resume)
         with open(os.path.join(out_dir, "matrix_config.json"), "r", encoding="utf-8") as f:
@@ -814,9 +1092,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         config.setdefault("alternate", True)
         if "--max-attempts" in (argv if argv is not None else sys.argv[1:]):
             config["max_attempts"] = args.max_attempts
+        elif not config.get("dry"):
+            config["max_attempts"] = max(int(config.get("max_attempts", 0)), args.max_attempts)   # never fewer than the default
     else:
         config = new_config(args, spec, runner)
-        out_dir = os.path.join(out_root, ("dry_" if args.dry else "") + datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+        if args.dir:
+            out_dir = os.path.expanduser(args.dir)
+            out_root = os.path.dirname(os.path.abspath(out_dir))
+        else:
+            out_dir = os.path.join(out_root, ("dry_" if args.dry else "") + datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+    config["held_awake"] = bool(args.held_awake)
 
     checks = run_preflight(config, out_root, runner, scenario_check=lambda: scenario_problems(spec))
     print(format_preflight(checks))

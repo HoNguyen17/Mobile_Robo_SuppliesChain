@@ -20,5 +20,34 @@ class TestMissionNodePlannerLabel(unittest.TestCase):
         self.assertIn("MetricsCollector(planner_name=str(planner_name))", self.src)
 
 
+
+class TestMissionNodeItemAck(unittest.TestCase):
+    def setUp(self):
+        with open(NODE, "r", encoding="utf-8") as f:
+            self.src = f.read()
+
+    def test_node_feeds_sim_ack_to_the_orchestrator(self):
+        self.assertIn('rospy.Subscriber("/sim/ack", String, self.on_sim_ack)', self.src)
+        self.assertIn("self.orchestrator.on_item_ack(", self.src)
+
+    def test_ack_timeout_is_a_parameter(self):
+        self.assertIn('rospy.get_param("~item_ack_timeout_s", 60.0)', self.src)
+
+    def test_node_passes_the_acknowledged_box_name(self):
+        self.assertIn('item_name=str(data.get("item_name", ""))', self.src)
+
+
+class TestMissionNodeAutoStartLimit(unittest.TestCase):
+    def setUp(self):
+        with open(NODE, "r", encoding="utf-8") as f:
+            self.src = f.read()
+
+    def test_limit_is_a_parameter_defaulting_to_three(self):
+        self.assertIn('rospy.get_param("~max_consecutive_failures", 3)', self.src)
+
+    def test_auto_dispatch_asks_the_orchestrator(self):
+        self.assertIn("self.orchestrator.auto_dispatch_allowed(self.max_consecutive_failures)", self.src)
+
+
 if __name__ == "__main__":
     unittest.main()

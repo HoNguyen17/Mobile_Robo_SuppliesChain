@@ -38,9 +38,11 @@ public class RobotPosePublisher : MonoBehaviour
 
     void Awake()
     {
-        if (GetComponent<ItemCarrier>() == null) gameObject.AddComponent<ItemCarrier>();
+        // The operations scene's robot carries a ManipulatorCarrier instead (ADR-085); never both on one robot.
+        if (GetComponent<ItemCarrier>() == null && GetComponent<ManipulatorCarrier>() == null) gameObject.AddComponent<ItemCarrier>();
         if (GetComponent<ScenarioLoader>() == null) gameObject.AddComponent<ScenarioLoader>();
         if (GetComponent<PathVisualizer>() == null) gameObject.AddComponent<PathVisualizer>();
+        if (GetComponent<RobotCameraSwitch>() == null) gameObject.AddComponent<RobotCameraSwitch>();   // F3: follow the robot
     }
 
     void Start()

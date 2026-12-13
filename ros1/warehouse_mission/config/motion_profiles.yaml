@@ -1,0 +1,18 @@
+# Industrial AMR motion profiles (speed in m/s, costmap inflation in m)
+profiles:
+  Standard:
+    max_lin: 0.72
+    inflation_radius: 0.38
+    description: "Fast industrial AMR cruise speed for empty outbound & standard cargo"
+  Heavy:
+    max_lin: 0.54
+    inflation_radius: 0.40
+    description: "Controlled high-payload transport speed (30 kg ZMP safe)"
+  Fragile:
+    max_lin: 0.44
+    inflation_radius: 0.42
+    description: "Smooth low-jerk transport speed for fragile optical/electronic cargo"
+  Hazardous:
+    max_lin: 0.48
+    inflation_radius: 0.42
+    description: "Safe controlled transport speed for hazardous cargo"

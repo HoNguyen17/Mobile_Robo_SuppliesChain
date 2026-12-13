@@ -19,6 +19,7 @@ Autonomous mobile-robot supply-chain system. Start with `docs/README.md` (ROS 1 
 - **Build:** `cd ~/nav_ws && catkin_make`
 - **Run:** Unity menu `Robotics > Warehouse > 1. Launch ROS System & RViz`, press Play, `2. Start Mission Node`, `3. Clean Stop All ROS`. Or `start_ros.bat`, Play, `start_mission.bat`, `stop_ros.bat`. D\* Lite instead of A\*: menu `Warehouse > 1D. Launch ROS System with D* Lite (WSL)`. Manual: `roslaunch warehouse_bringup bringup.launch`.
 - **A/B planner benchmark:** `README-BENCHMARK.md` (Unity menu `Warehouse > A-B Test`, or `ros1/turtlebot_control/scripts/ab_batch.py`).
+- **Milestone 3 campaign (one command):** Unity in Play, then `run_all.bat` (starts and stops ROS itself; resumes when run again). Report and deck in `~/ab_campaign/<time>/`. See `docs/ADR-025-one-command-campaign.md`.
 - **Database (optional):** `cd infra && cp .env.example .env && docker compose up -d`.
 
 ## Conventions
@@ -38,7 +39,7 @@ Autonomous mobile-robot supply-chain system. Start with `docs/README.md` (ROS 1 
 - `WarehouseProjectHDRP/`, `com.unity.robotics.warehouse.*`, `.yamato/`, `Documentation/`: upstream Unity material; the packages may be hidden dependencies.
 - `WarehouseProjectURP/Library/`, `Temp/`, `Logs/`: generated, git-ignored.
 - Ask before deleting or restructuring files.
-- `start_ros.bat`, `stop_ros.bat` and Unity menu 3 run `killall -9 ... python3`, which kills every python3 process in the WSL distro, including a running A/B batch. Never use them during a batch, and do not use `killall` or `pkill` in new code.
+- `start_ros.bat`, `stop_ros.bat`, Unity menu 1 (Launch ROS System) and Unity menu 3 run `killall -9 ... python3`, which kills every python3 process in the WSL distro, including a running A/B batch. Never use them during a batch, and do not use `killall` or `pkill` in new code.
 
 ## Agent skills
 

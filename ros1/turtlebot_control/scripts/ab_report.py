@@ -363,19 +363,18 @@ def compute_planner_metrics(runs: List[Dict[str, Any]]) -> Dict[str, Any]:
             "n": len(replan_med_clean),
         }
 
-    # Replan path_ready ms (D* only)
+    # Replan path_ready ms (both planners log it since ADR-027; older A* CSVs leave it empty)
     replan_pr_stats = None  # type: Optional[Dict[str, Any]]
-    if is_dstar:
-        pr_med_vals = [_to_float(r.get("replan_path_ready_median_ms")) for r in valid_runs]
-        pr_med_clean = [v for v in pr_med_vals if v is not None]
-        pr_p95_vals = [_to_float(r.get("replan_path_ready_p95_ms")) for r in valid_runs]
-        pr_p95_clean = [v for v in pr_p95_vals if v is not None]
-        if pr_med_clean:
-            replan_pr_stats = {
-                "median": float(statistics.median(pr_med_clean)),
-                "p95_largest": float(max(pr_p95_clean)) if pr_p95_clean else None,
-                "n": len(pr_med_clean),
-            }
+    pr_med_vals = [_to_float(r.get("replan_path_ready_median_ms")) for r in valid_runs]
+    pr_med_clean = [v for v in pr_med_vals if v is not None]
+    pr_p95_vals = [_to_float(r.get("replan_path_ready_p95_ms")) for r in valid_runs]
+    pr_p95_clean = [v for v in pr_p95_vals if v is not None]
+    if pr_med_clean:
+        replan_pr_stats = {
+            "median": float(statistics.median(pr_med_clean)),
+            "p95_largest": float(max(pr_p95_clean)) if pr_p95_clean else None,
+            "n": len(pr_med_clean),
+        }
 
     plans_vals = [_to_float(r.get("plans")) for r in valid_runs]
     early_replans_vals = [_to_float(r.get("early_replans")) for r in valid_runs]
@@ -652,9 +651,10 @@ def generate_markdown_report(scenarios_data: Dict[str, Dict[str, Any]]) -> str:
         )
         lines.append("| Replan ms (median) | {} | {} | {} |".format(a_rp_str, d_rp_str, r_rp))
 
-        # Replan path_ready ms (D* only, secondary row)
+        # Replan path_ready ms (secondary row; A* logs it too since ADR-027, older A* CSVs show "-")
+        a_pr_str = _format_replan_pr(astar.get("replan_path_ready_ms") if astar else None)
         d_pr_str = _format_replan_pr(dstar.get("replan_path_ready_ms") if dstar else None)
-        lines.append("| ↳ Replan Path Ready ms (D* only) | - | {} | - |".format(d_pr_str))
+        lines.append("| ↳ Replan Path Ready ms | {} | {} | - |".format(a_pr_str, d_pr_str))
 
         # Planner time per run (s)
         a_pts = _format_stat(astar.get("plan_time_s") if astar else None, unit="s", digits=2)
@@ -1164,9 +1164,11 @@ tr:hover {
             html.escape(a_rp_str), html.escape(d_rp_str), r_rp
         ))
 
-        # Replan path ready (D* only)
+        # Replan path ready (both planners since ADR-027)
+        a_pr_str = _format_replan_pr(astar.get("replan_path_ready_ms") if astar else None)
         d_pr_str = _format_replan_pr(dstar.get("replan_path_ready_ms") if dstar else None)
-        html_parts.append('<tr><td>&nbsp;&nbsp;↳ Replan Path Ready ms (D* only)</td><td>-</td><td>{}</td><td class="ratio-col">-</td></tr>'.format(
+        html_parts.append('<tr><td>&nbsp;&nbsp;↳ Replan Path Ready ms</td><td>{}</td><td>{}</td><td class="ratio-col">-</td></tr>'.format(
+            html.escape(a_pr_str),
             html.escape(d_pr_str)
         ))
 

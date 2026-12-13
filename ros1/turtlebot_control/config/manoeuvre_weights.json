@@ -1,0 +1,14 @@
+{
+  "adr": "ADR-061",
+  "note": "Learned comfort weights of the manoeuvre planner (Bayesian optimisation, point 56 of 61, confirmed on warehouses 2650-3149). Opt-in: /nav/manoeuvre_weights; the default stays the hand table until the Unity check.",
+  "weights": {
+    "time": 0.9506046669422622,
+    "lateral": 0.6012067725487799,
+    "left": 2.8355266753266664,
+    "turn": 7.999999999999998,
+    "switch": 0.3753176530525541,
+    "side": 6.967613759394267,
+    "restart": 0.5619210946750167,
+    "comfort": 17.842395474455795
+  }
+}

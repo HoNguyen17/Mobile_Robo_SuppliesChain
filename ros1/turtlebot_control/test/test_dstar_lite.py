@@ -11,9 +11,9 @@ import unittest.mock
 from typing import Any
 
 import support  # noqa: F401 (puts scripts/ on sys.path)
+from planner_core import DStarLitePlanner
 from dstar_lite import (
     DStarLite,
-    DStarLitePlanner,
     IncrementalInflation,
     disc_offsets,
     expand_lidar_hit,
@@ -404,7 +404,7 @@ class DStarLitePlannerTest(unittest.TestCase):
         rows = [".........."] * 10
         self.raw = make_grid(rows, res=0.1)
         self.maps = InflatedMaps(self.raw)
-        self.planner = DStarLitePlanner(self.maps, widen_every=5.0)
+        self.planner = DStarLitePlanner(self.maps)
 
     def test_path_starts_and_ends_where_asked(self):
         start = (0.15, 0.15)
@@ -531,7 +531,7 @@ class DStarLitePlannerTest(unittest.TestCase):
 
 
 class DStarLiteFallbackTest(unittest.TestCase):
-    def test_fallback_to_narrower_radius_and_probe_widening(self):
+    def test_fallback_to_narrower_radius_and_back_as_soon_as_the_wide_one_is_free(self):
         res = 0.05
         w, h = 100, 100
         data = [0] * (w * h)
@@ -545,7 +545,7 @@ class DStarLiteFallbackTest(unittest.TestCase):
                 data[j * w + i] = 100
         raw = Grid(data, w, h, res)
         maps = InflatedMaps(raw)
-        planner = DStarLitePlanner(maps, widen_every=5.0)
+        planner = DStarLitePlanner(maps)
 
         # Coordinates with y values not on a cell border:
         # 25.3 cells * 0.05 = 1.265 m
@@ -564,14 +564,12 @@ class DStarLiteFallbackTest(unittest.TestCase):
         planner.plan(start, goal, snap_distance=snap_distance, radii=radii, now=1.0)
         self.assertEqual(planner.stats.level, 1)
 
-        # 3. Door reopened; still before widen_every (now=2.0 < 1.0 + 5.0) -> still Level 1
+        # 3. Door reopened: back to Level 0 at the next plan, as A* does (ADR-027: the same radius policy for both;
+        #    the old D* stayed on the narrow radius for up to 5 s, a clearance difference that was not the algorithm)
         planner.set_obstacles([])
         planner.plan(start, goal, snap_distance=snap_distance, radii=radii, now=2.0)
-        self.assertEqual(planner.stats.level, 1)
-
-        # 4. After widen_every (now=7.0 >= 1.0 + 5.0) -> back to Level 0
-        planner.plan(start, goal, snap_distance=snap_distance, radii=radii, now=7.0)
         self.assertEqual(planner.stats.level, 0)
+        self.assertFalse(planner.stats.rebuilt)   # the level-0 search was kept and repaired, not built again
 
         # 5. Whole wall closed (both door and narrow gap blocked) -> NoPath
         gap_cells = [(i, j) for i in (40, 41) for j in range(60, 73)]
@@ -634,10 +632,12 @@ class DStarLiteViewSnapshotTest(unittest.TestCase):
         self.assertIsNotNone(snapshot)
         pts = [cell_center(raw, j * w + i) for i, j in obs_cells]
         expected = inflate(overlay_obstacles(raw, pts), planner.stats.radius)
+        # the lethal cells are 100; the others carry the cost gradient (1..90) since ADR-031
         self.assertEqual(
-            list(snapshot.data),
+            [100 if v == 100 else 0 for v in snapshot.data],
             [100 if v else 0 for v in expected.data]
         )
+        self.assertTrue(any(0 < v < 100 for v in snapshot.data))
 
     def test_later_plan_does_not_mutate_earlier_snapshot(self):
         w, h, res = 30, 30, 0.05
@@ -839,18 +839,18 @@ class AisleScenarioOverlayFilterTest(unittest.TestCase):
 class DStarPlannerInitStructureTest(unittest.TestCase):
     def test_init_contains_publishers_and_subscribers_and_callbacks_clean(self):
         planner_path = os.path.normpath(
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "dstar_planner.py")
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "planner_node.py")
         )
         with open(planner_path, "r", encoding="utf-8") as f:
             tree = ast.parse(f.read(), filename=planner_path)
 
-        dstar_class = None
+        dstar_class = None   # both planners are this class with another KIND (ADR-027)
         for node in ast.walk(tree):
-            if isinstance(node, ast.ClassDef) and node.name == "DStarPlanner":
+            if isinstance(node, ast.ClassDef) and node.name == "GridPlannerNode":
                 dstar_class = node
                 break
 
-        self.assertIsNotNone(dstar_class, "DStarPlanner class not found")
+        self.assertIsNotNone(dstar_class, "GridPlannerNode class not found")
 
         init_func = None
         other_methods = []
@@ -906,6 +906,15 @@ class FakeTime:
     def __sub__(self, other):
         val = other.to_sec() if hasattr(other, "to_sec") else float(other)
         return FakeDuration(self._t - val)
+
+    def __lt__(self, other):
+        return self._t < (other.to_sec() if hasattr(other, "to_sec") else float(other))
+
+
+class TwistStub:
+    def __init__(self) -> None:
+        self.linear = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
+        self.angular = types.SimpleNamespace(x=0.0, y=0.0, z=0.0)
 
 
 class FakeDuration:
@@ -1058,6 +1067,28 @@ class StringStub:
         self.data = data
 
 
+class Float32MultiArrayStub:     # /nav/manoeuvre_profile (ADR-064 amendment 8)
+    def __init__(self, data=None) -> None:
+        self.data = list(data or [])
+
+
+class MarkerStub:
+    CYLINDER, DELETEALL = 3, 3
+
+    def __init__(self):
+        ns = types.SimpleNamespace
+        self.header = ns(frame_id="")
+        self.ns, self.id, self.type, self.action = "", 0, 0, 0
+        self.pose = ns(position=ns(x=0.0, y=0.0, z=0.0), orientation=ns(x=0.0, y=0.0, z=0.0, w=1.0))
+        self.scale = ns(x=0.0, y=0.0, z=0.0)
+        self.color = ns(r=0.0, g=0.0, b=0.0, a=0.0)
+
+
+class MarkerArrayStub:
+    def __init__(self):
+        self.markers = []
+
+
 @contextlib.contextmanager
 def fake_rospy_context(params=None, mod_name="dstar_planner_smoke", script_name="dstar_planner.py"):
     fake_rospy = FakeRospy(params)
@@ -1076,19 +1107,26 @@ def fake_rospy_context(params=None, mod_name="dstar_planner_smoke", script_name=
         "sensor_msgs.msg": types.ModuleType("sensor_msgs.msg"),
         "std_msgs": types.ModuleType("std_msgs"),
         "std_msgs.msg": types.ModuleType("std_msgs.msg"),
+        "visualization_msgs": types.ModuleType("visualization_msgs"),
+        "visualization_msgs.msg": types.ModuleType("visualization_msgs.msg"),
     }
+    modules_dict["visualization_msgs.msg"].Marker = MarkerStub
+    modules_dict["visualization_msgs.msg"].MarkerArray = MarkerArrayStub
     modules_dict["geometry_msgs.msg"].PoseStamped = PoseStampedStub
+    modules_dict["geometry_msgs.msg"].Twist = TwistStub
     modules_dict["nav_msgs.msg"].OccupancyGrid = OccupancyGridStub
     modules_dict["nav_msgs.msg"].Path = PathStub
     modules_dict["sensor_msgs.msg"].LaserScan = LaserScanStub
     modules_dict["std_msgs.msg"].Empty = EmptyStub
     modules_dict["std_msgs.msg"].String = StringStub
+    modules_dict["std_msgs.msg"].Float32MultiArray = Float32MultiArrayStub
 
     planner_file = os.path.normpath(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", script_name)
     )
 
     with unittest.mock.patch.dict(sys.modules, modules_dict):
+        sys.modules.pop("planner_node", None)   # the shared node module must bind this fake rospy (ADR-027)
         spec = importlib.util.spec_from_file_location(mod_name, planner_file)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
@@ -1104,9 +1142,10 @@ class NodeSmokeTest(unittest.TestCase):
         with fake_rospy_context({}, "dp_wiring_test") as (mod, fake_rospy):
             node = mod.DStarPlanner()
             expected_subs = {
-                "/map", "/robot/pose", "/scan", "/move_base_simple/goal", "/nav/replan", "/nav/cancel",
+                "/map", "/robot/pose", "/scan", "/move_base_simple/goal", "/nav/replan", "/nav/cancel", "/nav/clear_memory",
             }
-            expected_pubs = {"/planned_path", "/costmap", "/nav/leg_result"}
+            expected_pubs = {"/planned_path", "/costmap", "/nav/leg_result", "/nav/tracks", "/nav/tracks_markers",
+                             "/nav/manoeuvre_profile"}
             self.assertEqual(set(fake_rospy.subscribers.keys()), expected_subs)
             self.assertEqual(set(fake_rospy.publishers.keys()), expected_pubs)
 
@@ -1155,7 +1194,7 @@ class NodeSmokeTest(unittest.TestCase):
             r = 0.025
             hit_r = float("inf")
             while r <= 3.5:
-                px = 1.0 + r * math.cos(theta)
+                px = 1.0 - 0.064 + r * math.cos(theta)   # from the lidar, 0.064 m behind the base (URDF scan_joint)
                 py = 3.0 + r * math.sin(theta)
                 ci = int(math.floor(px / res))
                 cj = int(math.floor(py / res))
@@ -1187,7 +1226,7 @@ class NodeSmokeTest(unittest.TestCase):
             path_on = fake_rospy.publishers["/planned_path"][-1]
             max_y_on = max(p.pose.position.y for p in path_on.poses)
             self.assertLess(max_y_on, 3.5)
-            self.assertEqual(node_on.current_path_radius, 0.40)
+            self.assertEqual(node_on.current_path_radius, 0.35)   # the nominal radius (ADR-031: no 0.40 rung)
             obs_on_len = len(node_on.obstacle_cells)
 
         # Case 2: fix off (both False)
@@ -1195,8 +1234,12 @@ class NodeSmokeTest(unittest.TestCase):
         with fake_rospy_context(params_off, "dp_e2e_off") as (mod, fake_rospy):
             node_off = mod.DStarPlanner()
             node_off.on_map(map_msg)
-            node_off.on_pose(pose_msg)
-            node_off.on_scan(scan_msg)
+            # three scans 0.2 s apart: an object is remembered once the tracker has confirmed it (ADR-042)
+            for k in range(3):
+                pose_msg.header.stamp = FakeTime(100.0 + 0.2 * k)
+                scan_msg.header.stamp = FakeTime(100.0 + 0.2 * k)
+                node_off.on_pose(pose_msg)
+                node_off.on_scan(scan_msg)
             node_off.on_goal(goal_msg)
             self.assertTrue(node_off.scheduler.wait_idle(10.0))
             path_off = fake_rospy.publishers["/planned_path"][-1]
@@ -1299,7 +1342,7 @@ class NodeSmokeTest(unittest.TestCase):
                 r = 0.025
                 hit_r = float("inf")
                 while r <= 3.5:
-                    px = 1.0 + r * math.cos(theta)
+                    px = 1.0 - 0.064 + r * math.cos(theta)   # from the lidar (URDF scan_joint)
                     py = 3.0 + r * math.sin(theta)
                     ci = int(math.floor(px / res))
                     cj = int(math.floor(py / res))
@@ -1373,9 +1416,10 @@ class NodeSmokeTest(unittest.TestCase):
         with fake_rospy_context({}, "ap_wiring_test", "astar_planner.py") as (mod, fake_rospy):
             node = mod.AStarPlanner()
             expected_subs = {
-                "/map", "/robot/pose", "/scan", "/move_base_simple/goal", "/nav/replan", "/nav/cancel",
+                "/map", "/robot/pose", "/scan", "/move_base_simple/goal", "/nav/replan", "/nav/cancel", "/nav/clear_memory",
             }
-            expected_pubs = {"/planned_path", "/costmap", "/nav/leg_result"}
+            expected_pubs = {"/planned_path", "/costmap", "/nav/leg_result", "/nav/tracks", "/nav/tracks_markers",
+                             "/nav/manoeuvre_profile"}
             self.assertEqual(set(fake_rospy.subscribers.keys()), expected_subs)
             self.assertEqual(set(fake_rospy.publishers.keys()), expected_pubs)
             self.assertTrue(node._get_param_cached("~filter_static_hits", True))

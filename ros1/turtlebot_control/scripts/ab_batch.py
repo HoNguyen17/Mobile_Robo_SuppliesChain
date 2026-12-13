@@ -375,7 +375,57 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         default=False,
         help="Do not generate the per-batch report (ab_matrix.py makes its own)",
     )
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--box",
+        action="store_true",
+        default=False,
+        help="Passed to ab_run: keep the draggable red box in the scene ('ID?seed=N&box=on', ADR-023). Needs --seed-base",
+    )
+    parser.add_argument(
+        "--mix",
+        choices=("realistic", "stress", "blind"),
+        default=None,
+        help="Passed to ab_run: workers who see the robot ('ID?seed=N&mix=<mix>', ADR-065). Needs --seed-base",
+    )
+    parser.add_argument(
+        "--strict-fingerprint",
+        action="store_true",
+        default=False,
+        help="Passed to ab_run: a run whose start pose sees lidar hits that are not on the map is invalid (ADR-021)",
+    )
+    parser.add_argument(
+        "--interaction",
+        choices=["rules", "manoeuvre"],
+        default="rules",
+        help="How people are passed: rules (ADR-042, default) or manoeuvre (ADR-044); the launch argument `interaction`",
+    )
+    parser.add_argument(
+        "--manoeuvre-weights",
+        default="",
+        metavar="FILE",
+        help="With --interaction manoeuvre, a weight table (ADR-061), e.g. "
+             "~/nav_ws/src/turtlebot_control/config/manoeuvre_weights.json; the launch argument `manoeuvre_weights`. "
+             "Empty (default): the hand table",
+    )
+    parser.add_argument(
+        "--manoeuvre-commit",
+        default="",
+        metavar="PARTS",
+        help="With --interaction manoeuvre, the commitment parts (ADR-064), e.g. hold,side,pivot,release; the launch "
+             "argument `manoeuvre_commit`. Empty (default): none",
+    )
+    args = parser.parse_args(argv)
+    if args.manoeuvre_weights and args.interaction != "manoeuvre":
+        parser.error("--manoeuvre-weights acts only with --interaction manoeuvre")
+    if args.manoeuvre_commit and args.interaction != "manoeuvre":
+        parser.error("--manoeuvre-commit acts only with --interaction manoeuvre")
+    if args.manoeuvre_commit:
+        try:
+            from manoeuvre_planner import parse_commit
+            args.manoeuvre_commit = ",".join(parse_commit(args.manoeuvre_commit))
+        except ValueError as exc:
+            parser.error(str(exc))
+    return args
 
 
 class TeeLogger:
@@ -509,6 +559,23 @@ def scan_log_for_respawns(log_path: str, max_bytes: Optional[int] = None) -> int
     except Exception:
         pass
     return count
+
+
+def read_fingerprints(session_dir: str, planner: str) -> List[Dict[str, Any]]:
+    """The per-run environment fingerprints ab_run wrote (fingerprint_<planner>.jsonl, ADR-021); [] when there are none."""
+    out = []  # type: List[Dict[str, Any]]
+    try:
+        with open(os.path.join(session_dir, "fingerprint_%s.jsonl" % planner), "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        continue
+    except OSError:
+        pass
+    return out
 
 
 def parse_csv_summary(csv_path: str) -> Dict[str, Any]:
@@ -660,6 +727,12 @@ def write_handoff(
             cli_args_dict.pop("dstar_trigger_debug", None)
         if getattr(args, "dstar_obstacle_memory_s", 6.0) == 6.0:
             cli_args_dict.pop("dstar_obstacle_memory_s", None)
+        if getattr(args, "interaction", "rules") == "rules":
+            cli_args_dict.pop("interaction", None)
+        if not getattr(args, "manoeuvre_weights", ""):
+            cli_args_dict.pop("manoeuvre_weights", None)
+        if not getattr(args, "manoeuvre_commit", ""):
+            cli_args_dict.pop("manoeuvre_commit", None)
         header_text = (
             "===== header =====\n"
             f"Time: {datetime.datetime.now().isoformat()}\n"
@@ -815,6 +888,15 @@ def run_batch(args: argparse.Namespace, runner: Optional[Runner] = None) -> int:
         logger.log(f"D* obstacle_memory_s: {dstar_obstacle_memory_s} (--dstar-obstacle-memory-s {dstar_obstacle_memory_s})")
     if dstar_trigger_debug:
         logger.log("D* trigger_debug: True (--dstar-trigger-debug true)")
+    interaction = str(getattr(args, "interaction", "rules"))
+    if interaction != "rules":
+        logger.log(f"Interaction: {interaction} (--interaction {interaction}, ADR-044)")
+    weights = str(getattr(args, "manoeuvre_weights", "") or "")
+    if weights:
+        logger.log(f"Manoeuvre weights: {weights} (--manoeuvre-weights, ADR-061)")
+    commit = str(getattr(args, "manoeuvre_commit", "") or "")
+    if commit:
+        logger.log(f"Manoeuvre commitment: {commit} (--manoeuvre-commit, ADR-064)")
     logger.log(f"Session directory: {session_dir}")
     logger.log(f"Output directory:  {out_dir}")
 
@@ -889,6 +971,12 @@ def run_batch(args: argparse.Namespace, runner: Optional[Runner] = None) -> int:
             bringup_cmd = ["roslaunch", "warehouse_bringup", "bringup.launch", f"rviz:={rviz_val}"]
             if planner == "dstar":
                 bringup_cmd.append("nav:=false")
+            elif interaction != "rules":
+                bringup_cmd.append(f"interaction:={interaction}")   # the default command stays as it was
+                if weights:
+                    bringup_cmd.append(f"manoeuvre_weights:={weights}")   # ADR-061
+                if commit:
+                    bringup_cmd.append(f"manoeuvre_commit:={commit}")     # ADR-064
 
             logger.log(f"Launching bringup: {' '.join(bringup_cmd)}")
             p_bringup = runner.popen(
@@ -964,6 +1052,12 @@ def run_batch(args: argparse.Namespace, runner: Optional[Runner] = None) -> int:
                 runner.rosparam_set("/dstar_planner/obstacle_memory_s", dstar_obstacle_memory_s)
 
                 dstar_cmd = ["roslaunch", "turtlebot_control", "navigation_dstar.launch"]
+                if interaction != "rules":
+                    dstar_cmd.append(f"interaction:={interaction}")
+                    if weights:
+                        dstar_cmd.append(f"manoeuvre_weights:={weights}")   # ADR-061
+                    if commit:
+                        dstar_cmd.append(f"manoeuvre_commit:={commit}")     # ADR-064
                 logger.log(f"Launching D* navigation: {' '.join(dstar_cmd)}")
                 p_dstar = runner.popen(
                     dstar_cmd,
@@ -1059,6 +1153,12 @@ def run_batch(args: argparse.Namespace, runner: Optional[Runner] = None) -> int:
                 cmd_ab_run += ["--seed-base", str(args.seed_base)]
             if getattr(args, "first_index", 1) != 1:
                 cmd_ab_run += ["--first-index", str(args.first_index)]
+            if getattr(args, "strict_fingerprint", False):
+                cmd_ab_run.append("--strict-fingerprint")
+            if getattr(args, "box", False):
+                cmd_ab_run.append("--box")
+            if getattr(args, "mix", None):
+                cmd_ab_run += ["--mix", str(args.mix)]   # ADR-065
             logger.log(f"Executing benchmark: {' '.join(cmd_ab_run)}")
 
             watchdog_s = repeats * (args.timeout + args.settle + 60.0)
@@ -1167,6 +1267,7 @@ def run_batch(args: argparse.Namespace, runner: Optional[Runner] = None) -> int:
             if dstar_obstacle_memory_s == 6.0:
                 cli_args_dict.pop("dstar_obstacle_memory_s", None)
 
+            fingerprints = read_fingerprints(session_dir, planner)
             meta = {
                 "git_commit": batch_git_commit,
                 "git_status": batch_git_status,
@@ -1184,6 +1285,11 @@ def run_batch(args: argparse.Namespace, runner: Optional[Runner] = None) -> int:
                 "end_time": end_iso,
                 "ab_run_exit_code": ab_exit_code,
                 "respawn_count": respawns,
+                # ADR-021: what the lidar sees at the start pose, per run (count, cluster centroids, hash of /map)
+                "environment_fingerprints": fingerprints,
+                "env_dirty_runs": sum(
+                    1 for fp in fingerprints if (fp.get("fingerprint") or {}).get("median_kept") not in (None, 0, 0.0)
+                ),
             }
             if planner == "dstar" and not dstar_filter_static:
                 meta["dstar_filter_static"] = False
@@ -1191,6 +1297,12 @@ def run_batch(args: argparse.Namespace, runner: Optional[Runner] = None) -> int:
                 meta["dstar_trigger_debug"] = True
             if planner == "dstar" and dstar_obstacle_memory_s != 6.0:
                 meta["dstar_obstacle_memory_s"] = dstar_obstacle_memory_s
+            if interaction != "rules":
+                meta["interaction"] = interaction
+            if weights:
+                meta["manoeuvre_weights"] = weights
+            if commit:
+                meta["manoeuvre_commit"] = commit
             meta_path = os.path.join(session_dir, f"meta_{planner}.json")
             with open(meta_path, "w", encoding="utf-8") as f_meta:
                 json.dump(meta, f_meta, indent=2)

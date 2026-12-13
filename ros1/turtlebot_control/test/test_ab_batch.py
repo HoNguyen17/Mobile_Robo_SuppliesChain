@@ -8,6 +8,7 @@ Python 3.8 compatible.
 """
 
 import ast
+import contextlib
 import csv
 import io
 import json
@@ -336,6 +337,63 @@ class TestAbBatchOrchestrator(unittest.TestCase):
             self.assertEqual(bringup_a, [
                 "roslaunch", "warehouse_bringup", "bringup.launch", "rviz:=false"
             ])
+
+    def test_the_interaction_reaches_the_launch_commands_only_when_it_is_not_the_rules(self):
+        """ADR-044: --interaction manoeuvre adds interaction:=manoeuvre to the launch that starts the navigation."""
+        for planner, launch in (("astar", "bringup.launch"), ("dstar", "navigation_dstar.launch")):
+            fake = FakeRunner()
+            with tempfile.TemporaryDirectory() as tmpdir:
+                args = ab_batch.parse_args(["--planner", planner, "--repeats", "1", "--out", tmpdir,
+                                            "--interaction", "manoeuvre"])
+                self.assertEqual(ab_batch.run_batch(args, runner=fake), 0)
+                cmd, = [c for c in fake.popen_calls if launch in " ".join(c)]
+                self.assertIn("interaction:=manoeuvre", cmd)
+            fake = FakeRunner()
+            with tempfile.TemporaryDirectory() as tmpdir:
+                args = ab_batch.parse_args(["--planner", planner, "--repeats", "1", "--out", tmpdir])
+                self.assertEqual(ab_batch.run_batch(args, runner=fake), 0)
+                self.assertFalse(any("interaction" in " ".join(c) for c in fake.popen_calls))
+
+    def test_the_weight_table_reaches_the_launch_commands_only_with_the_manoeuvre_planner(self):
+        """ADR-061: --manoeuvre-weights adds manoeuvre_weights:=FILE beside interaction:=manoeuvre; refused with the rules."""
+        for planner, launch in (("astar", "bringup.launch"), ("dstar", "navigation_dstar.launch")):
+            fake = FakeRunner()
+            with tempfile.TemporaryDirectory() as tmpdir:
+                args = ab_batch.parse_args(["--planner", planner, "--repeats", "1", "--out", tmpdir,
+                                            "--interaction", "manoeuvre", "--manoeuvre-weights", "/w.json"])
+                self.assertEqual(ab_batch.run_batch(args, runner=fake), 0)
+                cmd, = [c for c in fake.popen_calls if launch in " ".join(c)]
+                self.assertIn("manoeuvre_weights:=/w.json", cmd)
+                self.assertIn("interaction:=manoeuvre", cmd)
+            fake = FakeRunner()
+            with tempfile.TemporaryDirectory() as tmpdir:
+                args = ab_batch.parse_args(["--planner", planner, "--repeats", "1", "--out", tmpdir,
+                                            "--interaction", "manoeuvre"])
+                self.assertEqual(ab_batch.run_batch(args, runner=fake), 0)
+                self.assertFalse(any("manoeuvre_weights" in " ".join(c) for c in fake.popen_calls))
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ab_batch.parse_args(["--manoeuvre-weights", "/w.json"])
+
+    def test_the_commitment_reaches_the_launch_commands_only_with_the_manoeuvre_planner(self):
+        """ADR-064: --manoeuvre-commit adds manoeuvre_commit:=PARTS beside interaction:=manoeuvre; refused with the
+        rules and for an unknown part."""
+        for planner, launch in (("astar", "bringup.launch"), ("dstar", "navigation_dstar.launch")):
+            fake = FakeRunner()
+            with tempfile.TemporaryDirectory() as tmpdir:
+                args = ab_batch.parse_args(["--planner", planner, "--repeats", "1", "--out", tmpdir,
+                                            "--interaction", "manoeuvre", "--manoeuvre-commit", "hold, side,pivot,release"])
+                self.assertEqual(ab_batch.run_batch(args, runner=fake), 0)
+                cmd, = [c for c in fake.popen_calls if launch in " ".join(c)]
+                self.assertIn("manoeuvre_commit:=hold,side,pivot,release", cmd)
+            fake = FakeRunner()
+            with tempfile.TemporaryDirectory() as tmpdir:
+                args = ab_batch.parse_args(["--planner", planner, "--repeats", "1", "--out", tmpdir,
+                                            "--interaction", "manoeuvre"])
+                self.assertEqual(ab_batch.run_batch(args, runner=fake), 0)
+                self.assertFalse(any("manoeuvre_commit" in " ".join(c) for c in fake.popen_calls))
+        for bad in (["--manoeuvre-commit", "hold"], ["--interaction", "manoeuvre", "--manoeuvre-commit", "hold,flee"]):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                ab_batch.parse_args(bad)
 
     def test_dstar_params_set_before_navigation_dstar_launch(self):
         fake = FakeRunner()

@@ -4,12 +4,19 @@
 The path state and the controller are in path_tracker.py. This node only connects
 them to ROS.
 
-  in : /robot/pose, /planned_path, /nav/cancel, parameter /nav/max_lin
-  out: /cmd_vel, /nav/leg_result
+  in : /robot/pose, /planned_path, /scan, /map, /nav/cancel, parameter /nav/max_lin
+  out: /cmd_vel, /nav/leg_result, /nav/replan
+
+One path follower and one speed layer (motion_control.py, ADR-033, ADR-042): Regulated Pure Pursuit along the plan;
+the speed is the minimum of the path's, the field ahead (protective stop, warning slow), the people limit and the
+time-to-conflict with walking workers (/nav/tracks), then smoothed. Where to pass a person is the global plan's job.
+A hold of 2 s asks the planner for a new path (ADR-032); a hold that does not clear runs the recovery (ADR-034).
 
 Time is simulation time (ADR-009): the node waits for Unity's first /clock message and
 survives Unity pressing Play again, which restarts the clock at 0.
 """
+import json
+import math
 import os
 import sys
 import time
@@ -17,9 +24,9 @@ from typing import Optional
 
 import rospy
 from geometry_msgs.msg import PoseStamped, Twist
-from nav_msgs.msg import Path
+from nav_msgs.msg import OccupancyGrid, Path
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import Empty, String
+from std_msgs.msg import Empty, Float32MultiArray, String
 
 # catkin_make runs this file through a wrapper in devel/lib, so the folder with the
 # modules next to it is not on sys.path by itself.
@@ -33,19 +40,25 @@ from nav_common import (  # noqa: E402
     leg_result,
     wait_for_clock,
 )
+from grid_planner import Grid  # noqa: E402
+from planner_core import point_is_static, static_beam_mask  # noqa: E402
 from path_tracker import (  # noqa: E402
     ARRIVED,
     DRIVING,
     STALE,
     WAYPOINT_TOL,
-    PathTracker,
-    check_flank_obstacle,
-    check_frontal_obstacle,
     yaw_from_quaternion,
 )
+import motion_control as mc  # noqa: E402
+from manoeuvre_planner import load_weights, parse_commit, profile_from_message  # noqa: E402
+import recovery as rec  # noqa: E402
+import start_brake as sbk  # noqa: E402  (ADR-069)
 
 MAX_LIN = 0.26  # m/s, used while /nav/max_lin is not set: the Waffle Pi's top speed
 RATE_HZ = 20.0
+BLOCKED_REPLAN_S = 2.0  # a close-range hold this long asks the planner for a new path (ADR-032)
+STALL_S = 3.0           # commanded to drive but less than STALL_DIST_M of progress in this long: stalled (ADR-034)
+STALL_DIST_M = 0.02
 POSE_TIMEOUT = 0.5  # s of simulation time: with an older /robot/pose the robot stops
 LATCH_WINDOW = 3.0  # s: right after start, a path older than this node is ignored
 
@@ -60,10 +73,46 @@ class PathFollower:
         final_tol = finite_or(
             rospy.get_param("~final_tol", 0.20), 0.20, 0.05
         )
-        self.tracker = PathTracker(waypoint_tol, POSE_TIMEOUT, final_tol)
+        self.tracker = mc.RegulatedPurePursuit(waypoint_tol, POSE_TIMEOUT, final_tol)   # ADR-033
+        self.smoother = mc.VelocitySmoother()
+        self.tracks = []  # the moving and standing tracks of /nav/tracks (ADR-030)
+        self.tracks_time = None  # type: Optional[float]
+        self.profile = []  # type: list   # ADR-064 execute: the planner's verified profile (its message data)
+        self.profile_time = None  # type: Optional[float]
+        self.yields = 0
+        self.recovery = rec.Recovery()   # ADR-034
+        self.progress_xy = None  # type: Optional[tuple]  # stall watchdog: where the robot last made progress
+        self.progress_t = 0.0
+        self.stalled = False
+        # ADR-042: how fast to follow the path; ADR-044: with /nav/interaction "manoeuvre" the speed among walking
+        # people comes from the manoeuvre planner's rollout (the planner node reads the same parameter)
+        # ADR-061: the weight table of /nav/manoeuvre_weights, the same file the planner node reads; empty: the hand table
+        interaction = str(rospy.get_param("/nav/interaction", "rules"))
+        weights = None
+        weights_path = str(rospy.get_param("/nav/manoeuvre_weights", ""))
+        if weights_path and interaction == "manoeuvre":
+            try:
+                weights = load_weights(os.path.expanduser(weights_path))
+                rospy.loginfo("Manoeuvre weights loaded from %s", weights_path)
+            except (OSError, ValueError) as exc:
+                rospy.logerr("Manoeuvre weights not loaded (%s): %s; the hand table is used", weights_path, exc)
+        parts = ()                 # ADR-064: /nav/manoeuvre_commit, as the planner reads it: "pivot" (the pivot guard)
+        if interaction == "manoeuvre":   # and "execute" (amendment 8: the path is driven in a walker's corridor)
+            try:
+                parts = parse_commit(str(rospy.get_param("/nav/manoeuvre_commit", "")))
+            except ValueError as exc:
+                rospy.logerr("Manoeuvre commitment not set: %s; none is used", exc)
+        self.speed = mc.SpeedLayer(interaction, weights, hold_pivot="pivot" in parts, execute="execute" in parts)
+        # ADR-069 (adopted): hold while a person who stood starts towards the path, release as soon as they move away
+        # or the speed layer's resume test clears them; updated on every /nav/tracks message (the scan rate)
+        self.brake = sbk.StartBrake(release=True) if bool(rospy.get_param("/nav/start_brake", False)) else None
+        self.brake_hold = False
+        if self.brake is not None:
+            rospy.loginfo("Start brake with release (ADR-069): on")
         self.clock = ClockWatch()
         self.latest: Optional[PoseStamped] = None  # replaced as one object
         self.latest_scan: Optional[LaserScan] = None
+        self.static_grid: Optional[Grid] = None  # the static /map, to ignore wall returns in the lookahead zone
         self.blocked_since: Optional[float] = None
         self.last_replan_time: float = 0.0
         self.start_time = rospy.Time.now()
@@ -72,10 +121,15 @@ class PathFollower:
         self.cmd_pub = rospy.Publisher("/cmd_vel", Twist, queue_size=1)
         self.result_pub = rospy.Publisher("/nav/leg_result", String, queue_size=10)
         self.replan_pub = rospy.Publisher("/nav/replan", Empty, queue_size=1)
+        self.clear_pub = rospy.Publisher("/nav/clear_memory", Empty, queue_size=1)   # recovery (ADR-034)
+        self.event_pub = rospy.Publisher("/nav/event", String, queue_size=10)        # one message per recovery cycle
         rospy.Subscriber("/robot/pose", PoseStamped, self.on_pose)
         rospy.Subscriber("/planned_path", Path, self.on_path)
         rospy.Subscriber("/scan", LaserScan, self.on_scan)
+        rospy.Subscriber("/map", OccupancyGrid, self.on_map)
         rospy.Subscriber("/nav/cancel", Empty, self.on_cancel)
+        rospy.Subscriber("/nav/tracks", String, self.on_tracks)
+        rospy.Subscriber("/nav/manoeuvre_profile", Float32MultiArray, self.on_profile)
         rospy.on_shutdown(self.stop)
         rospy.loginfo(
             "path_follower ready (waypoint_tol=%.2f m, final_tol=%.2f m). Waiting for a new path...",
@@ -94,6 +148,14 @@ class PathFollower:
 
     def on_scan(self, msg: LaserScan) -> None:
         self.latest_scan = msg
+
+    def on_map(self, msg: OccupancyGrid) -> None:
+        info = msg.info
+        try:
+            self.static_grid = Grid(msg.data, info.width, info.height, info.resolution,
+                                    info.origin.position.x, info.origin.position.y)
+        except ValueError:
+            pass  # keep the last good map
 
     def on_path(self, msg: Path) -> None:
         # /planned_path is latched, so a path planned before this node started
@@ -134,113 +196,9 @@ class PathFollower:
         cmd = self.tracker.step(pos.x, pos.y, yaw, age, max_lin)
 
         if cmd.status == DRIVING:
-            v_lin = cmd.linear
-            v_ang = cmd.angular
-
-            # If driving forward (not pivoting on the spot), check frontal obstacles
-            if v_lin > 0.0:
-                close_obstacle = None
-                far_obstacle = None
-                if self.latest_scan is not None:
-                    scan_age = (now - self.latest_scan.header.stamp).to_sec()
-                    if 0.0 <= scan_age <= 1.0:
-                        scan = self.latest_scan
-                        # Zone 2: Close emergency stop obstacle (0.18m to 0.55m)
-                        close_obstacle = check_frontal_obstacle(
-                            scan.ranges,
-                            scan.angle_min,
-                            scan.angle_increment,
-                            scan.range_min,
-                            scan.range_max,
-                            stop_dist=0.55,
-                            corridor_half_width=0.25,
-                            min_dist=0.18,
-                        )
-                        # Zone 1: Lookahead replan zone (0.55m to 2.80m)
-                        if close_obstacle is None:
-                            far_obstacle = check_frontal_obstacle(
-                                scan.ranges,
-                                scan.angle_min,
-                                scan.angle_increment,
-                                scan.range_min,
-                                scan.range_max,
-                                stop_dist=2.80,
-                                corridor_half_width=0.32,
-                                min_dist=0.55,
-                            )
-
-                if close_obstacle is not None:
-                    # Check if robot is already at final goal standoff (e.g. shelf docking zone)
-                    if cmd.is_last and 0.0 <= cmd.remaining_dist <= 0.32:
-                        self.stop()
-                        self.blocked_since = None
-                        self.tracker.arrive()
-                        self.report(SUCCEEDED)
-                        rospy.loginfo(
-                            "Arrived at destination standoff (dist=%.2f m, obstacle=%.2f m). Leg succeeded.",
-                            cmd.remaining_dist,
-                            close_obstacle,
-                        )
-                        return
-
-                    if self.blocked_since is None:
-                        self.blocked_since = now.to_sec()
-                    v_lin = 0.0  # hold forward motion to avoid collision!
-                    # Do NOT zero v_ang: keep v_ang = cmd.angular so robot can pivot away!
-                    rospy.logwarn_throttle(
-                        1.0,
-                        "Close frontal obstacle detected at %.2f m! Holding forward velocity...",
-                        close_obstacle,
-                    )
-                    blocked_dur = now.to_sec() - self.blocked_since
-                    if blocked_dur >= 0.3 and (now.to_sec() - self.last_replan_time >= 1.0):
-                        rospy.logwarn(
-                            "Blocked at close range for %.1f s: requesting replan on /nav/replan...",
-                            blocked_dur,
-                        )
-                        self.replan_pub.publish(Empty())
-                        self.last_replan_time = now.to_sec()
-
-                elif far_obstacle is not None:
-                    self.blocked_since = None
-                    # Do not trigger replan if we are approaching the final goal
-                    if not (cmd.is_last and 0.0 <= cmd.remaining_dist <= 0.60):
-                        if now.to_sec() - self.last_replan_time >= 1.0:
-                            rospy.loginfo(
-                                "Lookahead obstacle detected ahead at %.2f m! Requesting early replan...",
-                                far_obstacle,
-                            )
-                            self.replan_pub.publish(Empty())
-                            self.last_replan_time = now.to_sec()
-                else:
-                    self.blocked_since = None
-
-                # Flank / side clearance guard: if bypassing an obstacle, ensure side doesn't scrape
-                if close_obstacle is None and self.latest_scan is not None:
-                    flank = check_flank_obstacle(
-                        self.latest_scan.ranges,
-                        self.latest_scan.angle_min,
-                        self.latest_scan.angle_increment,
-                        self.latest_scan.range_min,
-                        self.latest_scan.range_max,
-                        side_dist=0.28,
-                    )
-                    if flank is not None:
-                        s_dist, s_yr = flank
-                        # Obstacle closer than 28cm laterally: apply repulsive steering nudge away
-                        bias_w = -0.35 if s_yr > 0 else 0.35
-                        v_ang += bias_w
-                        v_lin = min(v_lin, 0.12)  # slow down safely while clearing obstacle flank
-                        rospy.logwarn_throttle(
-                            1.0,
-                            "Obstacle flank proximity (dist=%.2f m, y=%.2f m): nudging heading away",
-                            s_dist,
-                            s_yr,
-                        )
-            else:
-                # Pivoting in place: clear blocked timer so robot can turn freely
-                self.blocked_since = None
-
+            v_lin, v_ang = self.limit(cmd, now, pos.x, pos.y, yaw, max_lin)
+            if v_lin is None:
+                return   # arrived at the standoff in front of the goal rack (reported in limit)
             twist = Twist()
             twist.linear.x = v_lin
             twist.angular.z = v_ang
@@ -263,6 +221,139 @@ class PathFollower:
             self.report(SUCCEEDED)
             rospy.loginfo("Arrived at the goal: x=%.2f y=%.2f", pos.x, pos.y)
 
+    def limit(self, cmd, now, x: float, y: float, yaw: float, max_lin: float):
+        """(linear, angular) after the speed layer, the recovery and the smoother (ADR-033, ADR-042); (None, None) when
+        the leg ended (the standoff in front of the goal rack, or recovery exhausted)."""
+        dt = 1.0 / RATE_HZ
+        scan = self.latest_scan
+        fresh = scan is not None and 0.0 <= (now - scan.header.stamp).to_sec() <= 1.0
+        points = mc.scan_points(scan.ranges, scan.angle_min, scan.angle_increment, scan.range_min, scan.range_max) \
+            if fresh else []
+        gap = mc.free_gap_ahead(points)
+        tracks = self.tracks if (self.tracks_time is not None and now.to_sec() - self.tracks_time <= 1.0) else []
+        if tracks and "futures_t" in tracks[0]:   # ADR-046: how old the predicted futures are (made at the scan)
+            tracks = [dict(tr, futures_age=max(0.0, now.to_sec() - float(tr["futures_t"]))) if "futures_t" in tr else tr
+                      for tr in tracks]
+        planned = (profile_from_message(self.profile, now.to_sec() - self.profile_time)
+                   if self.profile_time is not None else None)      # ADR-064 execute: None when stale or none is set
+        brake = self.brake_hold and bool(tracks)   # ADR-069: only on fresh tracks
+        warn = None
+        if mc.WARN_BEYOND and self.static_grid is not None:   # ADR-091: the warning ramp ignores the map beyond the end
+            grid = self.static_grid
+            warn = mc.warning_gap(points, (x, y, yaw), mc.path_left(self.tracker.ahead), tracks,
+                                  lambda qx, qy: point_is_static(grid, (x, y, yaw), qx, qy))
+        v, w, hold, hard = self.speed.limit((x, y, yaw), cmd.linear, cmd.angular, tracks, gap, max_lin,
+                                            self.tracker.ahead, rec.rear_is_free(points), planned=planned,
+                                            extra_cap=0.0 if brake else math.inf, warn_gap=warn,
+                                            state=self.smoother.state() if mc.PREDICT_RESPONSE else None)   # ADR-094
+
+        # The standoff: the last metre ends at the goal rack, which fills the protective field; arriving there is
+        # success, but only when what is in front is the static map (the rack), not a worker (ADR-029 review)
+        if hard and cmd.is_last and 0.0 <= cmd.remaining_dist <= 0.32 and self.front_is_static(scan, x, y, yaw):
+            self.stop()
+            self.blocked_since = None
+            self.tracker.arrive()
+            self.report(SUCCEEDED)
+            rospy.loginfo("Arrived at destination standoff (dist=%.2f m, gap %.2f m). Leg succeeded.", cmd.remaining_dist, gap)
+            return None, None
+
+        # ADR-034: stall watchdog: told to drive, but no progress (wheels stalled, pressed against something)
+        t = now.to_sec()
+        if self.smoother.v > 0.03:
+            if self.progress_xy is None or math.hypot(x - self.progress_xy[0], y - self.progress_xy[1]) > STALL_DIST_M:
+                self.progress_xy, self.progress_t = (x, y), t
+            elif t - self.progress_t > STALL_S and not self.stalled:
+                self.stalled = True
+                rospy.logwarn("Stalled: commanded to drive but moved less than %.2f m in %.0f s.", STALL_DIST_M, STALL_S)
+        else:
+            self.progress_xy = None
+        if self.stalled and not hold:
+            hold, hard = "stalled", True
+        # ADR-034: a hold that does not clear runs the recovery cycle (wait, clear memory, back up only from the
+        # protective field, replan, give up)
+        act = self.recovery.update(bool(hold), t, rec.rear_is_free(points), may_back_up=hard)
+        line = rec.describe(act, self.recovery.cycles)
+        if line:
+            rospy.logwarn(line)
+        nav_event = rec.event(act, self.recovery.cycles, t)
+        if nav_event is not None:
+            self.event_pub.publish(String(data=json.dumps(nav_event)))
+        if act == rec.ABORT:
+            self.stop()
+            self.blocked_since = None
+            self.tracker.cancel()
+            self.report(ABORTED, "recovery_exhausted")
+            return None, None
+        if act in (rec.BACKUP, rec.REPLAN):
+            self.stalled = False   # the recovery moves the robot or gets a new path: watch for progress again
+            self.progress_xy = None
+        if act == rec.BACKUP:
+            self.smoother.hard_stop(0.0)
+            return rec.BACKUP_V, 0.0
+        if act == rec.CLEAR:
+            self.clear_pub.publish(Empty())
+        if act == rec.REPLAN:
+            self.replan_pub.publish(Empty())
+            self.last_replan_time = t
+        if hold:
+            if self.blocked_since is None:
+                self.blocked_since = t
+                self.yields += 1 if hold.startswith("yielding") else 0
+                rospy.loginfo("Holding: %s.", hold)
+            blocked_dur = t - self.blocked_since
+            # ADR-032: a hold that lasts BLOCKED_REPLAN_S asks for a replan (the planner then takes any path it finds).
+            # Only for the protective field (something standing in the way): waiting for a walking person is not a
+            # blocked path, and asking every 2 s sent the robot round on a new path each time (Unity S-04, ADR-042).
+            # A wait that drags on still replans through the recovery cycle.
+            if hard and blocked_dur >= BLOCKED_REPLAN_S and t - self.last_replan_time >= BLOCKED_REPLAN_S:
+                rospy.logwarn("Blocked for %.1f s (%s): requesting replan on /nav/replan...", blocked_dur, hold)
+                self.replan_pub.publish(Empty())
+                self.last_replan_time = t
+            if hard:
+                return self.smoother.hard_stop(0.0)   # the protective field: stop now
+            return self.smoother(0.0, 0.0, dt)        # yielding: brake at the smoother's rate, no jolt
+        self.blocked_since = None
+        return self.smoother(v, w, dt)
+
+    def front_is_static(self, scan, x: float, y: float, yaw: float) -> bool:
+        """True when the nearest return in the corridor ahead is part of the static map (a rack or a wall)."""
+        if scan is None or self.static_grid is None:
+            return True   # no map to tell: keep the old behaviour
+        static = static_beam_mask(self.static_grid, (x, y, yaw), scan.ranges, scan.angle_min, scan.angle_increment)
+        best, best_static = float("inf"), True
+        for k, r in enumerate(scan.ranges):
+            if r is None or not (scan.range_min <= r <= scan.range_max):
+                continue
+            a = scan.angle_min + k * scan.angle_increment
+            px, py = mc.LIDAR_OFFSET_X + r * math.cos(a), r * math.sin(a)
+            if px > 0.0 and abs(py) <= mc.ROBOT_RADIUS_M + mc.CORRIDOR_MARGIN_M and px < best:
+                best, best_static = px, static[k]
+        return best_static
+
+    def on_tracks(self, msg: String) -> None:
+        try:
+            data = json.loads(msg.data)
+            self.tracks = list(data.get("tracks", []))
+            self.tracks_time = rospy.Time.now().to_sec()
+            self.update_brake(float(data.get("t", self.tracks_time)))
+        except (ValueError, AttributeError):
+            pass
+
+    def update_brake(self, t: float) -> None:
+        """ADR-069: one brake update per scan's tracks, with the robot's latest pose and the path ahead."""
+        if self.brake is None or self.latest is None:
+            return
+        p = self.latest.pose.position
+        hold = self.brake.update(t, (p.x, p.y), self.tracker.ahead, self.tracks)
+        if hold != self.brake_hold:
+            rospy.loginfo("Start brake: %s (holds %d, reasons %s)", "hold" if hold else "released",
+                          self.brake.holds, self.brake.reasons)
+        self.brake_hold = hold
+
+    def on_profile(self, msg: Float32MultiArray) -> None:
+        self.profile = list(msg.data)
+        self.profile_time = rospy.Time.now().to_sec()
+
     def on_clock_restart(self) -> None:
         """Unity pressed Play again: the pose and the leg belong to the old run."""
         self.latest = None
@@ -276,9 +367,13 @@ class PathFollower:
 
     # ---------------- output ----------------
     def stop(self) -> None:
+        self.smoother.reset()
         self.cmd_pub.publish(Twist())
 
     def report(self, outcome: str, reason: str = "") -> None:
+        self.recovery.reset()   # the leg is over: the next one starts with a full recovery budget
+        self.stalled = False
+        self.progress_xy = None
         self.result_pub.publish(String(data=leg_result(outcome, reason)))
 
 

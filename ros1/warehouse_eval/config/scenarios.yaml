@@ -7,15 +7,28 @@
 # After editing this file run:  python3 -m warehouse_eval.scenario_spec --write   (a test fails while the JSON is stale)
 #
 # Worker waypoints are ROS metres in frame map (ADR-010). A waypoint is absolute ({x, y}) or relative to the planned
-# straight route from `route.start` to `route.goal` ({f, offset_m}: f = fraction along it, offset_m = metres to the
-# left of the travel direction). `dwell_s` = seconds the worker waits there; -1 = for ever.
+# route `route.path` ({f, offset_m}: f = fraction of its length, offset_m = metres to the left of the travel direction;
+# without route.path the straight start-goal line). `dwell_s` = seconds the worker waits there; -1 = for ever.
+# `meet: {f, at_s}` computes start_delay_s from the geometry (ADR-022). A worker must not appear in plain view inside the
+# lidar range (layout_check.py, ADR-024): it starts behind a rack (in a side passage or the next aisle) or far away.
 # A worker is not in the scene before it starts: with start_trigger robot_departs it appears at its first waypoint
 # `start_delay_s + start_jitter_s * seeded_unit(seed, worker index)` seconds after the robot first leaves its start pose.
-# layout_checked stays false until the aisle geometry of the scenario was looked at in Unity (docs/test-plan.md, step U3).
+# encounter declares what the scenario is for (ADR-021): block = a worker occupies the robot's lane, skim = a worker passes within
+# 1 m without crossing it, none = no worker comes near. ros1/turtlebot_control/scripts/layout_check.py computes it from the map,
+# the planned route and the worker paths, checks the worker paths are clear of racks, and writes layout_report.json (the result
+# that used to be the hand-set flag layout_checked).
 
 route:
   start: [5.01, -0.05]
   goal: [-3.75, -3.13]
+  # The route the planner takes on the static map (layout_check.py plans it from the live /map and fails when this differs
+  # by more than 0.30 m). `f` of a worker waypoint is the fraction of THIS polyline's length, `offset_m` is to its left.
+  # The straight start-goal line is not the route: it passes through the rack at (3.5, -0.6).
+  path:
+    - [5.01, -0.05]
+    - [4.21, -0.84]
+    - [-1.52, -2.19]
+    - [-3.17, -3.17]
 
 scenarios:
   S-00:
@@ -62,7 +75,7 @@ scenarios:
     category: "Standard"
     tier: core
     leg_timeout_s: 90.0
-    layout_checked: false
+    encounter: skim
     criteria:
       success_rate: 0.85
       max_collisions: 1
@@ -95,7 +108,7 @@ scenarios:
     category: "Dynamic"
     tier: core
     leg_timeout_s: 90.0
-    layout_checked: true
+    encounter: none
     workers: []
 
   S-06:
@@ -103,118 +116,125 @@ scenarios:
     category: "Dynamic"
     tier: core
     leg_timeout_s: 90.0
-    layout_checked: false
+    encounter: block
     workers:
       - name: oncoming
         speed_mps: 0.5
         radius_m: 0.15
         mode: once
         start_trigger: robot_departs
-        start_delay_s: 0.0
         start_jitter_s: 3.0
+        meet: {f: 0.45}
         waypoints:
-          - {f: 0.85, offset_m: 0.0}
-          - {f: 0.05, offset_m: 0.0}
+          - {f: 0.80, offset_m: 0.0}
+          - {f: 0.20, offset_m: 0.0}
+
+  # ---- ADR-024 (2026-11-10): the workers below started in plain view of the lidar, 1.4 to 2.2 m from the robot, and
+  # appeared out of nowhere. They now start out of sight: 2.8 m from the route where a rack hides them, else 3.6 to 4.5 m away
+  # (beyond the 3.5 m lidar range when they appear), and walk in through the side passages, with the same meeting point.
 
   S-07:
     name: "Worker stops in the aisle, then walks on"
     category: "Dynamic"
     tier: core
     leg_timeout_s: 90.0
-    layout_checked: false
+    encounter: block
     workers:
       - name: stopper
         speed_mps: 0.5
         radius_m: 0.15
         mode: once
         start_trigger: robot_departs
-        start_delay_s: 0.0
         start_jitter_s: 3.0
+        meet: {f: 0.62, at_s: 5.0}
         waypoints:
-          - {f: 0.5, offset_m: 1.5}
-          - {f: 0.5, offset_m: 0.0, dwell_s: 6.0}
-          - {f: 0.5, offset_m: -1.5}
+          - {f: 0.62, offset_m: 2.8}
+          - {f: 0.62, offset_m: 0.0, dwell_s: 8.0}
+          - {f: 0.62, offset_m: -2.8}
 
   S-07b:
     name: "Worker stops in the aisle and stays"
     category: "Dynamic"
     tier: stress
     leg_timeout_s: 90.0
-    layout_checked: false
+    encounter: block
     workers:
       - name: stayer
         speed_mps: 0.5
         radius_m: 0.15
         mode: once
         start_trigger: robot_departs
-        start_delay_s: 0.0
         start_jitter_s: 3.0
+        meet: {f: 0.62, at_s: 12.0}
         waypoints:
-          - {f: 0.5, offset_m: 1.5}
-          - {f: 0.5, offset_m: 0.0}
+          - {f: 0.62, offset_m: 2.8}
+          - {f: 0.62, offset_m: 0.0}
 
   S-08:
     name: "Two workers crossing"
     category: "Dynamic"
     tier: core
     leg_timeout_s: 90.0
-    layout_checked: false
+    encounter: block
     workers:
       - name: crosser_a
         speed_mps: 0.5
         radius_m: 0.15
         mode: once
         start_trigger: robot_departs
-        start_delay_s: 0.0
-        start_jitter_s: 3.0
+        start_jitter_s: 2.0
+        meet: {f: 0.35}
         waypoints:
-          - {f: 0.35, offset_m: 1.5}
-          - {f: 0.35, offset_m: -1.5}
+          - {f: 0.35, offset_m: 4.5}
+          - {f: 0.35, offset_m: -3.6}
       - name: crosser_b
         speed_mps: 0.5
         radius_m: 0.15
         mode: once
         start_trigger: robot_departs
-        start_delay_s: 0.0
-        start_jitter_s: 3.0
+        start_jitter_s: 2.0
+        meet: {f: 0.60}
         waypoints:
-          - {f: 0.6, offset_m: -1.5}
-          - {f: 0.6, offset_m: 1.5}
+          - {f: 0.60, offset_m: -4.5}
+          - {f: 0.60, offset_m: 4.5}
 
   S-09:
     name: "Worker emerges from a side aisle"
     category: "Dynamic"
     tier: stress
     leg_timeout_s: 90.0
-    layout_checked: false
+    encounter: block
     workers:
       - name: emerger
         speed_mps: 0.5
         radius_m: 0.15
         mode: once
         start_trigger: robot_departs
-        start_delay_s: 4.0
-        start_jitter_s: 4.0
+        start_jitter_s: 3.0
+        meet: {f: 0.60, at_s: 2.0}
         waypoints:
-          - {f: 0.5, offset_m: 1.8}
-          - {f: 0.5, offset_m: -0.6}
+          - {f: 0.60, offset_m: -4.5}
+          - {f: 0.60, offset_m: 0.2}
 
   S-10:
     name: "Slower worker ahead, same direction"
     category: "Dynamic"
     tier: stress
     leg_timeout_s: 120.0
-    layout_checked: false
+    encounter: block
     workers:
       - name: slow_walker
         speed_mps: 0.2
         radius_m: 0.15
         mode: once
         start_trigger: robot_departs
-        start_delay_s: 0.0
         start_jitter_s: 2.0
+        # comes out of the side passage at f = 0.60 about 6 s before the robot gets there, then walks ahead of it
+        meet: {f: 0.60, at_s: 6.0}
         waypoints:
-          - {f: 0.3, offset_m: 0.0}
+          - {f: 0.60, offset_m: -2.8}
+          - {f: 0.60, offset_m: 0.0}
+          - {x: -1.52, y: -2.19}  # the corner of the route: a chord would cut through the rack corner
           - {f: 0.95, offset_m: 0.0}
 
   S-11:
@@ -222,15 +242,201 @@ scenarios:
     category: "Dynamic"
     tier: stress
     leg_timeout_s: 90.0
-    layout_checked: false
+    encounter: block
     workers:
       - name: vehicle
         speed_mps: 1.0
         radius_m: 0.15
         mode: once
         start_trigger: robot_departs
-        start_delay_s: 4.0
-        start_jitter_s: 6.0
+        start_jitter_s: 2.0
+        meet: {f: 0.62}
         waypoints:
-          - {f: 0.5, offset_m: 3.0}
-          - {f: 0.5, offset_m: -3.0}
+          - {f: 0.62, offset_m: 4.5}
+          - {f: 0.62, offset_m: -4.0}
+
+  # ---- ADR-024: a busy aisle, three workers with different behaviour in one run (crossing, oncoming on its own side of
+  # the aisle, a picker standing at the rack face). The other scenarios have one behaviour each.
+  S-12:
+    name: "Busy aisle: crossing, oncoming and a picker"
+    category: "Dynamic"
+    tier: core
+    leg_timeout_s: 120.0
+    encounter: block
+    workers:
+      - name: crosser
+        speed_mps: 0.5
+        radius_m: 0.15
+        mode: once
+        start_trigger: robot_departs
+        start_jitter_s: 2.0
+        meet: {f: 0.35}
+        waypoints:
+          - {f: 0.35, offset_m: -3.6}
+          - {f: 0.35, offset_m: 4.5}
+      - name: oncoming
+        speed_mps: 0.5
+        radius_m: 0.15
+        mode: once
+        start_trigger: robot_departs
+        start_jitter_s: 3.0
+        meet: {f: 0.40}
+        # keeps to its own side of the aisle: 0.6 m to the robot's left, so it passes, it does not walk into the robot
+        waypoints:
+          - {f: 0.70, offset_m: 0.6}
+          - {f: 0.20, offset_m: 0.6}
+      - name: picker
+        speed_mps: 0.5
+        radius_m: 0.15
+        mode: once
+        start_trigger: robot_departs
+        start_jitter_s: 3.0
+        meet: {f: 0.62, at_s: 8.0}
+        # walks out of the side passage to the rack face, picks for 25 s 0.75 m beside the route, walks back
+        waypoints:
+          - {f: 0.62, offset_m: -2.8}
+          - {f: 0.62, offset_m: -0.75, dwell_s: 25.0}
+          - {f: 0.62, offset_m: -2.8}
+
+  # ---- ADR-065 (2026-11-23): the realistic hard cases of reports/Realistic warehouse robot rescope.md. Run them with a
+  # worker mix (ID?seed=N&mix=realistic|stress): without one the worker is blind, as in every scenario above.
+
+  S-13:
+    name: "Blind corner: a worker steps out from behind a rack"
+    category: "Dynamic"
+    tier: realistic   # ADR-065: reported per worker class, not pooled into the planner decision (core / stress)
+    leg_timeout_s: 90.0
+    encounter: block
+    # The rack at x 3.5 to 4.0, y -0.5 to 0.45 (offline map) stands right of the route just after the start, which rounds
+    # its south-east corner 0.45 m away. A worker picks at its far (west) face, hidden from the robot and the lidar while
+    # the robot is east of the rack, then walks south past the rack end straight across the route. They see each other
+    # when the robot rounds the corner, about 1 to 1.5 m apart, with the worker already on a contact course.
+    workers:
+      - name: stepper
+        speed_mps: 0.6
+        radius_m: 0.15
+        mode: once
+        start_trigger: robot_departs
+        start_jitter_s: 3.0
+        meet: {f: 0.253}
+        waypoints:
+          - {x: 3.1, y: 0.2, dwell_s: 4.0}
+          - {x: 3.1, y: -2.5}
+
+  S-14:
+    name: "Standing picker at a rack face, partly in the way, then walks on"
+    category: "Dynamic"
+    tier: realistic   # ADR-065: reported per worker class, not pooled into the planner decision (core / stress)
+    leg_timeout_s: 120.0
+    encounter: block
+    # The rack at x -1.5 to -1.0, y -3.65 to -2.6 (offline map) stands left of the route's last bend. The picker walks in
+    # from beyond lidar range along the rack's west face and picks there for 20 s, back to the aisle, 0.34 m from the
+    # route centre (a robot that keeps its line touches it at 0.41 m). Then it walks on north-east across the route.
+    # It arrives about 8 s before the robot, so the robot meets a standing picker: pass with clearance, or wait, then
+    # resume. The delay is fixed (start_delay_s), because `meet` would time the crossing after the dwell, not the arrival:
+    # robot at f = 0.854 after (7.63 - 0.3) / 0.24 = 30.5 s; walk in 1.7 m at 0.5 m/s = 3.4 s;
+    # 30.5 - 8 - 3.4 - 3.0 / 2 = 17.6 s.
+    workers:
+      - name: picker
+        speed_mps: 0.5
+        radius_m: 0.15
+        mode: once
+        start_trigger: robot_departs
+        start_delay_s: 17.6
+        start_jitter_s: 3.0
+        waypoints:
+          - {x: -1.88, y: -4.5}
+          - {x: -1.88, y: -2.8, dwell_s: 20.0}
+          - {x: -1.95, y: -2.2}
+          - {x: -1.2, y: -1.0}
+
+  # ---- ADR-066 (2026-11-24): S-14b, the waiting picker, was tried and is NOT shipped: three manipulation checks on
+  # development seeds could not elicit a wait (26, 19 and 0 of 60 runs; the robot goes round a standing picker and
+  # slows, rather than stops, for a crossing one). Not achieved, nothing scored; its last definition is kept in
+  # docs/ADR-066-corner-diagnosis-and-waiting-picker.md and learn/waiting_picker.py for a redesign after the meeting.
+
+  # ---- ADR-066 Decision 3 / ADR-067 (2026-11-24): held-out blind corners, built and layout-checked before any ADR-067 run
+  # and never run on the unchanged stack before ADR-067's rule was fixed. They judge a robot change, not S-13: the
+  # worker stands hidden at a rack face from the reset and sets off when the robot passes a line across the route
+  # (robot_passes), so a slower robot meets the same phase. Each trigger is computed so that a robot keeping 0.24 m/s
+  # reaches the crossing point when the worker does: s_trigger = s_crossing - 0.24 x (worker's time to the crossing).
+  # Spread +- 0.3 m along the route by the seed.
+
+  S-13m:
+    name: "Held-out blind corner, mirrored: steps north from behind the rack south of the route"
+    category: "Dynamic"
+    tier: heldout   # ADR-067's judgement only
+    leg_timeout_s: 120.0
+    encounter: block
+    # rack x -1.50 to -1.00, y -3.65 to -2.60, 0.36 m south of the route; the worker waits at its west face (far from
+    # the approaching robot). Crossing (-1.85, -2.39) at s = 7.395 m; 1.19 s at 0.6 m/s; trigger s = 7.109 m, f = 0.7961
+    workers:
+      - name: stepper
+        speed_mps: 0.6
+        radius_m: 0.15
+        mode: once
+        start_trigger: robot_passes
+        trigger_at: {f: 0.7961}
+        trigger_jitter_m: 0.3
+        waypoints:
+          - {x: -1.85, y: -3.1}
+          - {x: -1.85, y: -1.3}
+
+  S-13c:
+    name: "Held-out blind corner, mid-route: steps south from behind the rack north of the route"
+    category: "Dynamic"
+    tier: heldout   # ADR-067's judgement only
+    leg_timeout_s: 120.0
+    encounter: block
+    # rack x 1.05 to 1.45, y -0.50 to 0.50, 0.96 m north of the route; the worker waits at its west face. Crossing
+    # (0.70, -1.67) at s = 4.730 m; 2.78 s at 0.6 m/s; trigger s = 4.064 m, f = 0.4550
+    workers:
+      - name: stepper
+        speed_mps: 0.6
+        radius_m: 0.15
+        mode: once
+        start_trigger: robot_passes
+        trigger_at: {f: 0.4550}
+        trigger_jitter_m: 0.3
+        waypoints:
+          - {x: 0.70, y: 0.0}
+          - {x: 0.70, y: -2.3}
+
+  S-13f:
+    name: "Held-out blind corner, fast walker: S-13's corner at 1.2 m/s"
+    category: "Dynamic"
+    tier: heldout   # ADR-067's judgement only
+    leg_timeout_s: 120.0
+    encounter: block
+    # S-13's rack and path; crossing (3.10, -1.10) at s = 2.265 m; 1.08 s at 1.2 m/s; trigger s = 2.004 m, f = 0.2245
+    workers:
+      - name: stepper
+        speed_mps: 1.2
+        radius_m: 0.15
+        mode: once
+        start_trigger: robot_passes
+        trigger_at: {f: 0.2245}
+        trigger_jitter_m: 0.3
+        waypoints:
+          - {x: 3.1, y: 0.2}
+          - {x: 3.1, y: -2.5}
+
+  S-13o:
+    name: "Held-out blind corner, oblique: S-13's corner, stepping out diagonally"
+    category: "Dynamic"
+    tier: heldout   # ADR-067's judgement only
+    leg_timeout_s: 120.0
+    encounter: block
+    # S-13's rack; the worker walks south-west across the route; crossing (2.46, -1.25) at s = 2.921 m; 2.64 s at
+    # 0.6 m/s; trigger s = 2.287 m, f = 0.2560
+    workers:
+      - name: stepper
+        speed_mps: 0.6
+        radius_m: 0.15
+        mode: once
+        start_trigger: robot_passes
+        trigger_at: {f: 0.2560}
+        trigger_jitter_m: 0.3
+        waypoints:
+          - {x: 3.1, y: 0.2}
+          - {x: 2.0, y: -2.3}

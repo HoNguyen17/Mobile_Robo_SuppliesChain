@@ -112,4 +112,45 @@ public sealed class NpcPath
     {
         return worker.start_delay_s + worker.start_jitter_s * SeededUnit(seed, workerIndex);
     }
+
+    /// <summary>The salt of a robot_within trigger's seeded spread (ADR-066); the start delays use salt = index.</summary>
+    public const int TriggerSalt = 2000;
+
+    /// <summary>
+    /// ADR-066, start_trigger robot_within: the distance (ROS metres, straight line) from the robot's centre to the
+    /// worker's first waypoint at which it starts its walk; scenario_spec.trigger_distance_m in Python.
+    /// </summary>
+    public static double TriggerDistance(NpcWorkerSpec worker, int seed, int workerIndex)
+    {
+        return (double)worker.trigger_m + (double)worker.trigger_jitter_m * (2.0 * SeededUnit(seed, TriggerSalt + workerIndex) - 1.0);
+    }
+
+    /// <summary>True for a worker that stands at its first waypoint until the robot sets it off (ADR-066).</summary>
+    public static bool StandsUntilTriggered(NpcWorkerSpec worker)
+    {
+        return worker.start_trigger == "robot_within" || worker.start_trigger == "robot_passes";
+    }
+
+    /// <summary>
+    /// Has the robot (centre, ROS metres) set this standing worker off? robot_within: within TriggerDistance of the first
+    /// waypoint. robot_passes: across the line normal to the route at (trigger_x, trigger_y), moved along the route
+    /// direction by ± trigger_jitter_m with the seed. scenario_spec.triggered in Python.
+    /// </summary>
+    public static bool Triggered(NpcWorkerSpec worker, int seed, int workerIndex, double robotX, double robotY)
+    {
+        if (worker.start_trigger == "robot_within")
+        {
+            NpcWaypoint wp0 = worker.waypoints[0];
+            double dx = robotX - wp0.x, dy = robotY - wp0.y;
+            return Math.Sqrt(dx * dx + dy * dy) <= TriggerDistance(worker, seed, workerIndex);
+        }
+        if (worker.start_trigger == "robot_passes")
+        {
+            double shift = (double)worker.trigger_jitter_m * (2.0 * SeededUnit(seed, TriggerSalt + workerIndex) - 1.0);
+            double ux = worker.trigger_dx, uy = worker.trigger_dy;
+            double px = worker.trigger_x + shift * ux, py = worker.trigger_y + shift * uy;
+            return (robotX - px) * ux + (robotY - py) * uy >= 0.0;
+        }
+        return false;
+    }
 }

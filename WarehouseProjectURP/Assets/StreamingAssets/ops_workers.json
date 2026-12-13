@@ -1,0 +1,24 @@
+{
+  "schema": 1,
+  "note": "ADR-088: the operations scene's walkway workers, started at Play (ScenarioLoader.ambientWorkersFile). The teammate's first three HumanoidWorker routes (branch Hieunewwarehouse 06e437d, ScenarioLoader.SpawnDefaultPatrollingHumanoid) in map metres (x = Unity Z / 4, y = -Unity X / 4), back and forth with his speeds and end pauses. His fourth route (Unity Z = +19.5) is left out: it runs 0.14 m from the robot's home pose. Checked by ros1/warehouse_eval/test/test_ops_workers.py.",
+  "scenarios": [
+    {
+      "id": "OPS-WALKWAYS",
+      "name": "Operations scene walkway workers (ADR-088)",
+      "workers": [
+        {"name": "east_corridor", "speed_mps": 0.34, "radius_m": 0.15, "mode": "pingpong", "start_trigger": "reset",
+         "start_delay_s": 0.0, "start_jitter_s": 0.0, "trigger_m": 0.0, "trigger_jitter_m": 0.0,
+         "trigger_x": 0.0, "trigger_y": 0.0, "trigger_dx": 0.0, "trigger_dy": 0.0,
+         "waypoints": [{"x": -2.375, "y": -1.5625, "dwell_s": 1.8}, {"x": 2.375, "y": -1.5625, "dwell_s": 1.8}]},
+        {"name": "west_corridor", "speed_mps": 0.32, "radius_m": 0.15, "mode": "pingpong", "start_trigger": "reset",
+         "start_delay_s": 0.0, "start_jitter_s": 0.0, "trigger_m": 0.0, "trigger_jitter_m": 0.0,
+         "trigger_x": 0.0, "trigger_y": 0.0, "trigger_dx": 0.0, "trigger_dy": 0.0,
+         "waypoints": [{"x": 2.375, "y": 1.5625, "dwell_s": 1.8}, {"x": -2.375, "y": 1.5625, "dwell_s": 1.8}]},
+        {"name": "crosswalk", "speed_mps": 0.30, "radius_m": 0.15, "mode": "pingpong", "start_trigger": "reset",
+         "start_delay_s": 0.0, "start_jitter_s": 0.0, "trigger_m": 0.0, "trigger_jitter_m": 0.0,
+         "trigger_x": 0.0, "trigger_y": 0.0, "trigger_dx": 0.0, "trigger_dy": 0.0,
+         "waypoints": [{"x": 0.0, "y": 4.0, "dwell_s": 2.2}, {"x": 0.0, "y": -4.0, "dwell_s": 2.2}]}
+      ]
+    }
+  ]
+}

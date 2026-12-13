@@ -16,6 +16,9 @@ import sys
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import env_fingerprint
+import nav_metrics
+
 ASTAR_REPLAN_TRIGGER = "Dynamic obstacle detected blocking current planned path ahead! Triggering early replan..."
 DSTAR_REPLAN_TRIGGER_PREFIX = "Dynamic obstacle detected blocking current planned path ahead! Triggering early replan..."
 
@@ -65,9 +68,32 @@ CSV_COLUMNS = [
     "seed",
     "npc_min_gap_m",
     "collisions_npc",
-]
+    "env_kept_median",
+    "env_dirty",
+    "npc_min_dist_m",
+    "encounter",
+    "box",
+    "plan_cpu_ms_total",       # ADR-029: CPU time of the planning thread, summed over the leg
+    "min_clearance_route_m",   # ADR-029: min_clearance_m without the last ROUTE_CLEARANCE_SKIP_M before the goal (the docking)
+    "recoveries",              # ADR-034: recovery cycles of the follower in the leg
+    "yields",                  # ADR-033: holds for a moving worker on a collision course
+    "mix",                     # ADR-065: realistic, stress or blind for a run with workers who see the robot; empty: scripted
+    "worker_classes",          # ADR-065: each worker's drawn class in index order, ";"-separated; empty without a mix
+    "collisions_npc_reactive",      # ADR-065: worker contacts split by the touched worker's class (/sim/collision
+    "collisions_npc_distracted",    #   worker_class); empty when a contact carries no class (Unity before ADR-065)
+    "collisions_npc_non_reactive",
+    "collisions_npc_human",         # ADR-071: contacts with the human-driven worker (worker_class "human")
+] + list(nav_metrics.COLUMNS)  # ADR-042: reaction, smoothness, path choice, comfort, contacts split by fault
+CLASS_COLUMNS = {"reactive": "collisions_npc_reactive", "distracted": "collisions_npc_distracted",
+                 "non-reactive": "collisions_npc_non_reactive", "human": "collisions_npc_human"}
+ROUTE_CLEARANCE_SKIP_M = 0.6
+RECOVERY_PREFIX = "Recovery cycle"         # path_follower (recovery.describe)
+YIELD_PREFIX = "Holding: yielding"         # path_follower (PathFollower.limit)
 
 ROBOT_FOOTPRINT_RADIUS_M = 0.257
+ENCOUNTER_RANGE_M = 1.5  # a run has an `encounter` when a worker comes within this distance (centre to centre) of the robot.
+#                          1.5 m since ADR-038: the stand-off of ADR-037 keeps the robot about 1 m from people, so the 1 m
+#                          of ADR-022 left most runs uncounted. Scenario design (scenario_geometry) still uses 1 m.
 DEFAULT_START_POSE = (5.01, -0.05)
 
 
@@ -95,9 +121,83 @@ def compute_npc_gap(
     return nearest - robot_radius_m - worker_radius_m
 
 
+def fingerprint_columns(fp: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """CSV values of an environment fingerprint (ADR-021): the median kept count and env_dirty (1, 0 or empty)."""
+    dirty = env_fingerprint.is_dirty(fp) if fp else None
+    return {
+        "env_kept_median": "" if not fp or fp.get("median_kept") is None else fp["median_kept"],
+        "env_dirty": "" if dirty is None else int(dirty),
+    }
+
+
+def encounter_columns(npc_dist_min: Optional[float]) -> Dict[str, Any]:
+    """CSV values of the encounter flag: the closest centre-to-centre distance and whether it was within
+    ENCOUNTER_RANGE_M (1.5 m)."""
+    if npc_dist_min is None:
+        return {"npc_min_dist_m": "", "encounter": 0}
+    return {"npc_min_dist_m": round(npc_dist_min, 3), "encounter": int(npc_dist_min <= ENCOUNTER_RANGE_M)}
+
+
+def nav_columns(poses: Sequence[Tuple[float, float, float, float]], cmd_vels: Sequence[Tuple[float, float, float]],
+                workers_tr: Sequence[Tuple[float, Sequence[Tuple[float, float]]]], collisions: Sequence[Dict[str, Any]],
+                route: Sequence[Tuple[float, float]], worker_radius_m: float) -> Dict[str, Any]:
+    """The ADR-042 columns of one leg (nav_metrics), with Unity's NPC collisions as the contacts. Blank without poses."""
+    if len(poses) < 2:
+        return {c: "" for c in nav_metrics.COLUMNS}
+    contact_times = [float(c["sim_time_s"]) for c in collisions
+                     if c.get("other_tag") == "NPC" and isinstance(c.get("sim_time_s"), (int, float))]
+    m = nav_metrics.summarize(poses, cmd_vels, workers_tr, route, contact_times, worker_radius_m)
+    return {c: (round(m[c], 3) if isinstance(m[c], float) and math.isfinite(m[c]) else
+                ("" if isinstance(m[c], float) else m[c])) for c in nav_metrics.COLUMNS}
+
+
+def trace_record(run_id: str, recorder: Any) -> Dict[str, Any]:
+    """The traces behind the ADR-042 columns, one JSON line per run (traces_<label>.jsonl), so the measures can be
+    recomputed later without a rerun."""
+    r3 = lambda xs: [[round(v, 3) for v in x] for x in xs]
+    return {"run_id": run_id, "poses": r3(recorder.poses), "cmds": r3(recorder.cmd_vels),
+            "workers": [[round(t, 3), [[round(x, 3), round(y, 3)] for x, y in ps]] for t, ps in recorder.workers_tr],
+            "collisions": list(recorder.collisions)}
+
+
 def count_npc_collisions(collisions: Sequence[Dict[str, Any]]) -> int:
     """Collision payloads (/sim/collision) whose other_tag is NPC."""
     return sum(1 for c in collisions if isinstance(c, dict) and c.get("other_tag") == "NPC")
+
+
+def npc_collisions_by_class(collisions: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """ADR-065: worker contacts split by the touched worker's class, from the worker_class that Unity adds to a
+    /sim/collision payload. All the class columns are empty when a worker contact has no class at all (a Unity build
+    before ADR-065), so an unclassed contact is never counted as one of them. ADR-071: a contact whose class is named
+    but not a column is counted in none of them and leaves the others as they are (it used to blank them all, which
+    would have erased the split of every run with a human-driven worker); collisions_npc still counts it."""
+    out = {col: 0 for col in CLASS_COLUMNS.values()}   # type: Dict[str, Any]
+    for c in collisions:
+        if not (isinstance(c, dict) and c.get("other_tag") == "NPC"):
+            continue
+        cls = c.get("worker_class")
+        if not cls:
+            return {k: "" for k in CLASS_COLUMNS.values()}
+        col = CLASS_COLUMNS.get(cls)
+        if col is not None:
+            out[col] += 1
+    return out
+
+
+def load_worker_model() -> Any:
+    """warehouse_eval.worker_model, found the same way as scenario_spec."""
+    load_scenario_spec()
+    from warehouse_eval import worker_model
+    return worker_model
+
+
+def worker_classes(seed: Optional[int], n_workers: int, mix: Optional[str]) -> str:
+    """ADR-065: the classes Unity draws for the workers of a seeded run with a mix (the harness's seeded_class with the
+    worker's index), e.g. "reactive;non-reactive". Empty without a mix or a seed."""
+    if not mix or seed is None:
+        return ""
+    wm = load_worker_model()
+    return ";".join(wm.seeded_class(seed, i, mix) for i in range(n_workers))
 
 
 def yaw_from_quaternion(x: float, y: float, z: float, w: float) -> float:
@@ -174,6 +274,7 @@ def parse_planned_line(text: str) -> Optional[Dict[str, Any]]:
         level = None
         path_ready_ms = None
         search_ms = None
+        cpu_ms = None
 
         for p in parts[4:]:
             kv = p.split("=")
@@ -189,6 +290,8 @@ def parse_planned_line(text: str) -> Optional[Dict[str, Any]]:
                     path_ready_ms = float(v.split()[0])
                 elif k == "search":
                     search_ms = float(v.split()[0])
+                elif k == "cpu":
+                    cpu_ms = float(v.split()[0])
 
         is_dstar = expanded is not None or rebuilt is not None
 
@@ -204,6 +307,7 @@ def parse_planned_line(text: str) -> Optional[Dict[str, Any]]:
             "level": level,
             "path_ready_ms": path_ready_ms,
             "search_ms": search_ms,
+            "cpu_ms": cpu_ms,
         }
     except Exception:
         return None
@@ -353,21 +457,55 @@ def compute_stops(
     return stops
 
 
+LIDAR_OFFSET_X = -0.064  # the lidar (base_scan) sits 0.064 m behind the footprint centre (URDF scan_joint)
+
+
+def planner_failed_first_plan(leg_result: Optional[Tuple[str, str]]) -> bool:
+    """True when the planner tried and found no path (aborted, no_path): a real failure that counts, not an invalid run.
+    A planner that could not try (no map, no pose: reason not_ready) or no result at all stays invalid (ADR-029)."""
+    return leg_result is not None and leg_result[0] == "aborted" and leg_result[1] == "no_path"
+
+
 def compute_min_clearance(
     scans: Sequence[Sequence[float]],
     footprint_radius: float = ROBOT_FOOTPRINT_RADIUS_M,
     min_range: float = 0.12,
-) -> float:
-    """Compute minimum clearance in metres from laser scans minus footprint radius."""
+    angle_min: Optional[float] = None,
+    angle_increment: Optional[float] = None,
+    lidar_offset: float = LIDAR_OFFSET_X,
+) -> Optional[float]:
+    """Smallest gap in metres between the footprint circle and any lidar return during the leg.
+
+    With the scan angles, each return is placed relative to the footprint centre (the lidar is lidar_offset along the
+    heading), so the distance is measured from the centre of the circle and not from the lidar (ADR-027: before, an
+    obstacle ahead looked 6.4 cm further away than it was, one behind 6.4 cm closer). Without the angles (old callers)
+    the raw range is used.
+    """
     min_dist = float("inf")
     for scan in scans:
-        for r in scan:
-            if not math.isnan(r) and not math.isinf(r) and r >= min_range:
-                if r < min_dist:
-                    min_dist = r
+        for k, r in enumerate(scan):
+            if r is None or math.isnan(r) or math.isinf(r) or r < min_range:
+                continue
+            if angle_min is not None and angle_increment is not None:
+                a = angle_min + k * angle_increment
+                d = math.hypot(lidar_offset + r * math.cos(a), r * math.sin(a))
+            else:
+                d = r
+            if d < min_dist:
+                min_dist = d
     if math.isinf(min_dist):
-        return 0.0
+        return None   # no scan in the leg: unknown, not contact (ADR-029; it used to be 0.0)
     return max(0.0, min_dist - footprint_radius)
+
+
+def scans_before_goal(scans: Sequence[Sequence[float]], scan_xy: Sequence[Optional[Tuple[float, float]]],
+                      goal: Tuple[float, float], skip_m: float = ROUTE_CLEARANCE_SKIP_M) -> List[Sequence[float]]:
+    """The scans taken while the robot was more than skip_m from the goal: the route without the docking at the rack."""
+    return [s for s, xy in zip(scans, scan_xy) if xy is not None and math.hypot(xy[0] - goal[0], xy[1] - goal[1]) > skip_m]
+
+
+def round_or_blank(v: Optional[float], digits: int = 3) -> Union[float, str]:
+    return "" if v is None else round(v, digits)
 
 
 def point_to_segment_dist(
@@ -476,6 +614,7 @@ def aggregate_plan_stats(
             "replan_path_ready_median_ms": "",
             "replan_path_ready_p95_ms": "",
             "plan_ms_total": "",
+            "plan_cpu_ms_total": "",
         }
 
     first = planned_logs[0]
@@ -488,6 +627,9 @@ def aggregate_plan_stats(
     )
 
     plan_ms_total_val = round(sum(p["plan_ms"] for p in planned_logs), 1)
+    # CPU time of the planning thread (ADR-029): wall time also counts the time the scan thread holds the GIL
+    cpus = [p.get("cpu_ms") for p in planned_logs]
+    plan_cpu_total_val = round(sum(cpus), 1) if all(c is not None for c in cpus) else ""
 
     replans = [p["plan_ms"] for p in planned_logs[1:]]
     if replans:
@@ -538,6 +680,7 @@ def aggregate_plan_stats(
         "replan_path_ready_median_ms": replan_pr_med,
         "replan_path_ready_p95_ms": replan_pr_p95,
         "plan_ms_total": plan_ms_total_val,
+        "plan_cpu_ms_total": plan_cpu_total_val,
     }
 
 
@@ -603,11 +746,16 @@ class RunRecorder:
         self.cmd_vels: List[Tuple[float, float, float]] = []  # (sim_time, lin_x, ang_z)
         self.paths: List[Tuple[float, List[Tuple[float, float]]]] = []  # (sim_time, [(x, y), ...])
         self.scans: List[List[float]] = []
+        self.scan_xy: List[Optional[Tuple[float, float]]] = []  # the robot position at each recorded scan (latest pose)
         self.collisions: List[Dict[str, Any]] = []
         self.npc_gap_min: Optional[float] = None
+        self.npc_dist_min: Optional[float] = None  # closest centre-to-centre robot-to-worker distance of the leg
         self.npc_samples: int = 0  # /sim/npc_poses messages with at least one worker during the leg
+        self.workers_tr: List[Tuple[float, List[Tuple[float, float]]]] = []  # (sim_time, worker positions), ADR-042
         self.planned_logs: List[Dict[str, Any]] = []
         self.early_replans: int = 0
+        self.recoveries: int = 0   # recovery cycles of the follower (ADR-034)
+        self.yields: int = 0       # holds for a moving worker (ADR-033)
         self.leg_result: Optional[Tuple[str, str]] = None  # (outcome, reason)
         self.latest_ack: Optional[Dict[str, Any]] = None
         self.latest_ack_sim_time: Optional[float] = None
@@ -634,11 +782,16 @@ class RunRecorder:
         self.cmd_vels = []
         self.paths = []
         self.scans = []
+        self.scan_xy = []
         self.collisions = []
         self.npc_gap_min = None
+        self.npc_dist_min = None
         self.npc_samples = 0
+        self.workers_tr = []
         self.planned_logs = []
         self.early_replans = 0
+        self.recoveries = 0
+        self.yields = 0
         self.leg_result = None
         self.recording = True
         self.settling = False
@@ -706,9 +859,13 @@ class RunRecorder:
         if self.settling:
             self.settle_paths_count += 1
 
-    def on_scan(self, ranges: Sequence[float]) -> None:
+    def on_scan(self, ranges: Sequence[float], angle_min: Optional[float] = None,
+                angle_increment: Optional[float] = None) -> None:
         if self.recording:
             self.scans.append(list(ranges))
+            self.scan_xy.append((self.poses[-1][1], self.poses[-1][2]) if self.poses else None)
+        if angle_min is not None and angle_increment is not None:
+            self.scan_angles = (float(angle_min), float(angle_increment))
 
     def on_collision(self, payload: Dict[str, Any]) -> None:
         if self.recording:
@@ -719,11 +876,18 @@ class RunRecorder:
         worker_xys: Sequence[Tuple[float, float]],
         robot_xy: Optional[Tuple[float, float]],
         worker_radius_m: float,
+        sim_time: Optional[float] = None,
     ) -> None:
-        """Ground-truth worker positions (metrics only, ADR-019). Keeps the smallest robot-to-worker gap of the leg."""
+        """Ground-truth worker positions (metrics only, ADR-019). Keeps the smallest robot-to-worker gap of the leg and,
+        with sim_time, the positions for the ADR-042 measures."""
         if not self.recording or robot_xy is None or not worker_xys:
             return
         self.npc_samples += 1
+        if sim_time is not None:
+            self.workers_tr.append((sim_time, [(float(x), float(y)) for x, y in worker_xys]))
+        dist = min(math.hypot(wx - robot_xy[0], wy - robot_xy[1]) for wx, wy in worker_xys)
+        if self.npc_dist_min is None or dist < self.npc_dist_min:
+            self.npc_dist_min = dist
         gap = compute_npc_gap(robot_xy, worker_xys, worker_radius_m)
         if gap is not None and (self.npc_gap_min is None or gap < self.npc_gap_min):
             self.npc_gap_min = gap
@@ -746,6 +910,12 @@ class RunRecorder:
             return
         if parse_early_replan_line(msg_text):
             self.early_replans += 1
+            return
+        if msg_text.startswith(RECOVERY_PREFIX):     # path_follower, ADR-034
+            self.recoveries += 1
+            return
+        if msg_text.startswith(YIELD_PREFIX):        # path_follower, ADR-033
+            self.yields += 1
             return
 
         parsed = parse_planned_line(msg_text)
@@ -786,12 +956,26 @@ def run_ab_experiment(
     rospy_mod: Any = None,
     seed_base: Optional[int] = None,
     first_index: int = 1,
+    strict_fingerprint: bool = False,
+    box: bool = False,
+    mix: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Execute the A/B testing matrix and record CSV results.
 
     Without seed_base the reset message is the bare scenario ID (the old protocol). With it, run k resets
     "<scenario>?seed=<seed_base + k>" (ADR-019), so run k of every planner meets the same worker timing.
     Run indices are first_index .. first_index + repeats - 1.
+
+    Every run records an environment fingerprint at the start pose (ADR-021): a run with kept lidar hits there is
+    flagged `env_dirty` and warned about, and its data is kept. With strict_fingerprint such a run is invalid instead
+    (reason "environment dirty"; the row and the fingerprint are still written).
+
+    With box the reset message is "<scenario>?seed=<n>&box=on" (ADR-023): the draggable red box stays in the scene, back at
+    its start position. It needs seed_base. The CSV column `box` says on or off for a seeded run and is empty for a plain one.
+
+    With mix (realistic, stress or blind) the reset message ends "&mix=<mix>" (ADR-065): Unity draws each worker's class
+    from the seed and the reactive and distracted ones see the robot and react. It needs seed_base. The CSV gets `mix`,
+    `worker_classes` (the same draw, in worker order) and the worker contacts split by the touched worker's class.
     """
     if rospy_mod is None:
         import rospy as rospy_mod  # noqa: F401
@@ -808,6 +992,14 @@ def run_ab_experiment(
     scenario_spec = load_scenario_spec()
     expected_workers = 0
     npc_radius_m = 0.15
+    if box and seed_base is None:
+        raise ValueError("--box needs --seed-base: box=on is part of the seeded reset message")
+    box_val = ("on" if box else "off") if seed_base is not None else ""
+    if mix is not None and seed_base is None:
+        raise ValueError("--mix needs --seed-base: mix= is part of the seeded reset message")
+    if mix is not None and mix not in scenario_spec.RESET_MIXES:
+        raise ValueError("--mix must be one of %s" % ", ".join(scenario_spec.RESET_MIXES))
+    mix_val = mix or ""
     if seed_base is not None:
         if seed_base < 0 or first_index < 1:
             raise ValueError("seed_base must be >= 0 and first_index >= 1")
@@ -820,6 +1012,10 @@ def run_ab_experiment(
         expected_workers = len(workers)
         if workers:
             npc_radius_m = max(float(w["radius_m"]) for w in workers)
+    try:   # the planned route of scenarios.yaml: the reference for the detour and reaction measures (ADR-042)
+        route = [tuple(p) for p in scenario_spec.route_polyline(scenario_spec.load_config())]
+    except Exception:   # an old or missing config must not stop the benchmark: the two measures stay blank
+        route = []
     label = custom_label or planner_type
     out_dir = os.path.expanduser(out_dir)
     csv_file = os.path.join(out_dir, f"{label}_runs.csv")
@@ -841,14 +1037,18 @@ def run_ab_experiment(
     clock_received = False
     map_received = False
     scan_received = False
+    latest_map_msg = None  # type: Any
+    collector = env_fingerprint.FingerprintCollector()
+    fingerprint_path = os.path.join(out_dir, f"fingerprint_{label}.jsonl")
 
     def handle_clock(msg: Clock) -> None:
         nonlocal clock_received
         clock_received = True
 
-    def handle_map(_msg: OccupancyGrid) -> None:
-        nonlocal map_received
+    def handle_map(msg: OccupancyGrid) -> None:
+        nonlocal map_received, latest_map_msg
         map_received = True
+        latest_map_msg = msg
 
     def handle_pose(msg: PoseStamped) -> None:
         nonlocal latest_pose
@@ -876,7 +1076,9 @@ def run_ab_experiment(
     def handle_scan(msg: LaserScan) -> None:
         nonlocal scan_received
         scan_received = True
-        recorder.on_scan(msg.ranges)
+        recorder.on_scan(msg.ranges, getattr(msg, "angle_min", None), getattr(msg, "angle_increment", None))
+        if collector.active and latest_pose is not None:
+            collector.offer(rospy_mod.Time.now().to_sec(), (latest_pose[0], latest_pose[1], latest_pose[3]), msg)
 
     def handle_collision(msg: String) -> None:
         try:
@@ -887,7 +1089,8 @@ def run_ab_experiment(
 
     def handle_npc_poses(msg: PoseArray) -> None:
         robot = (latest_pose[0], latest_pose[1]) if latest_pose is not None else None
-        recorder.on_npc_poses([(p.position.x, p.position.y) for p in msg.poses], robot, npc_radius_m)
+        recorder.on_npc_poses([(p.position.x, p.position.y) for p in msg.poses], robot, npc_radius_m,
+                              rospy_mod.Time.now().to_sec())
 
     def handle_leg_result(msg: String) -> None:
         try:
@@ -965,7 +1168,8 @@ def run_ab_experiment(
             break
 
         seed_val = (seed_base + run_idx) if seed_base is not None else ""
-        reset_text = scenario_spec.reset_message(scenario, seed_val if seed_base is not None else None)
+        reset_text = scenario_spec.reset_message(scenario, seed_val if seed_base is not None else None, box, mix)
+        classes_val = worker_classes(seed_val if seed_base is not None else None, expected_workers, mix)
 
         run_id = f"{label}_{scenario}_r{run_idx}_{int(time.time())}"
         started_at = datetime.datetime.now().isoformat()
@@ -996,6 +1200,8 @@ def run_ab_experiment(
                 "started_at": started_at,
                 "ended_at": datetime.datetime.now().isoformat(),
             })
+            row["box"] = box_val
+            row["mix"], row["worker_classes"] = mix_val, classes_val
             write_csv_row(csv_file, row)
             rows.append(row)
             continue
@@ -1041,7 +1247,16 @@ def run_ab_experiment(
             # Settle wait
             recorder.start_settle(ack_sim_time=ack_sim_time)
             sim_now = rospy_mod.Time.now().to_sec()
+            # The last WINDOW_S seconds of the settle are the environment fingerprint window (robot at the start pose).
+            lead_s = max(0.0, settle_s - env_fingerprint.WINDOW_S)
+            if lead_s > 0.0:
+                wait_for_sim_time(rospy_mod, sim_now + lead_s, timeout_wall_s=settle_s * 3.0)
+            try:
+                collector.begin(env_fingerprint.grid_from_occupancy(latest_map_msg))
+            except Exception:  # noqa: BLE001 (no map yet, or a malformed one: the fingerprint says "no_map")
+                collector.begin(None)
             wait_for_sim_time(rospy_mod, sim_now + settle_s, timeout_wall_s=settle_s * 3.0)
+            collector.end()
             recorder.stop_settle()
             diag_attempts.append(recorder.get_settle_diag())
 
@@ -1084,6 +1299,8 @@ def run_ab_experiment(
                 "started_at": started_at,
                 "ended_at": datetime.datetime.now().isoformat(),
             })
+            row["box"] = box_val
+            row["mix"], row["worker_classes"] = mix_val, classes_val
             write_csv_row(csv_file, row)
             rows.append(row)
             # Post-run cleanup: publish /nav/cancel and wait 1 s
@@ -1111,6 +1328,8 @@ def run_ab_experiment(
                 "started_at": started_at,
                 "ended_at": datetime.datetime.now().isoformat(),
             })
+            row["box"] = box_val
+            row["mix"], row["worker_classes"] = mix_val, classes_val
             write_csv_row(csv_file, row)
             rows.append(row)
             # Post-run cleanup: publish /nav/cancel and wait 1 s
@@ -1148,6 +1367,8 @@ def run_ab_experiment(
                 "started_at": started_at,
                 "ended_at": datetime.datetime.now().isoformat(),
             })
+            row["box"] = box_val
+            row["mix"], row["worker_classes"] = mix_val, classes_val
             write_csv_row(csv_file, row)
             rows.append(row)
             pub_cancel.publish(Empty())
@@ -1175,6 +1396,8 @@ def run_ab_experiment(
                 "started_at": started_at,
                 "ended_at": datetime.datetime.now().isoformat(),
             })
+            row["box"] = box_val
+            row["mix"], row["worker_classes"] = mix_val, classes_val
             write_csv_row(csv_file, row)
             rows.append(row)
             pub_cancel.publish(Empty())
@@ -1201,6 +1424,8 @@ def run_ab_experiment(
                 "started_at": started_at,
                 "ended_at": datetime.datetime.now().isoformat(),
             })
+            row["box"] = box_val
+            row["mix"], row["worker_classes"] = mix_val, classes_val
             write_csv_row(csv_file, row)
             rows.append(row)
             pub_cancel.publish(Empty())
@@ -1251,13 +1476,30 @@ def run_ab_experiment(
         if recorder.node_mismatch:
             outcome = "invalid"
             invalid_reason = "planner node mismatch"
-        elif len(recorder.planned_logs) == 0:
+        elif len(recorder.planned_logs) == 0 and not planner_failed_first_plan(recorder.leg_result):
             outcome = "invalid"
             invalid_reason = "no Planned line"
         elif seed_base is not None and expected_workers > 0 and recorder.npc_samples == 0:
             # An old Unity build takes "S-06?seed=7" as an unknown scenario, acks ok and runs an empty scene.
             outcome = "invalid"
             invalid_reason = "no worker seen"
+
+        # Environment fingerprint (ADR-021): recorded for every run that got as far as the goal message.
+        fingerprint = collector.result()
+        fp_cols = fingerprint_columns(fingerprint)
+        rospy_mod.loginfo("Run %d: %s", run_idx, env_fingerprint.describe(fingerprint))
+        if env_fingerprint.is_dirty(fingerprint):
+            rospy_mod.logwarn("Run %d: WARN the start pose sees lidar hits that are not on the map (env_dirty); "
+                              "the data is kept and flagged.", run_idx)
+            if strict_fingerprint and not invalid_reason:
+                outcome = "invalid"
+                invalid_reason = "environment dirty"
+        try:
+            env_fingerprint.append_jsonl(fingerprint_path, {
+                "run_index": run_idx, "seed": seed_val, "scenario": scenario, "planner": planner_type,
+                "run_id": run_id, "fingerprint": fingerprint})
+        except OSError as exc:
+            rospy_mod.logwarn("Run %d: could not write %s: %s", run_idx, fingerprint_path, exc)
 
         # F. Compute metrics & aggregate stats
         sim_time_to_goal = max(0.0, end_sim_time - start_sim_time)
@@ -1276,7 +1518,12 @@ def run_ab_experiment(
 
         stops = compute_stops(recorder.poses, start_sim_time=start_sim_time)
         collisions = len(recorder.collisions)
-        min_clearance = compute_min_clearance(recorder.scans)
+        angles = getattr(recorder, "scan_angles", None)
+        min_clearance = compute_min_clearance(recorder.scans, angle_min=angles[0] if angles else None,
+                                              angle_increment=angles[1] if angles else None)
+        min_clearance_route = compute_min_clearance(scans_before_goal(recorder.scans, recorder.scan_xy, goal_xy),
+                                                    angle_min=angles[0] if angles else None,
+                                                    angle_increment=angles[1] if angles else None)
 
         plan_stats = aggregate_plan_stats(recorder.planned_logs)
         plan_share_val = compute_plan_share_pct(
@@ -1307,7 +1554,11 @@ def run_ab_experiment(
             "path_ratio": path_ratio_val,
             "stops": stops,
             "collisions": collisions,
-            "min_clearance_m": round(min_clearance, 3),
+            "min_clearance_m": round_or_blank(min_clearance),
+            "min_clearance_route_m": round_or_blank(min_clearance_route),
+            "plan_cpu_ms_total": plan_stats["plan_cpu_ms_total"],
+            "recoveries": recorder.recoveries,
+            "yields": recorder.yields,
             "plans": plan_stats["plans"],
             "early_replans": recorder.early_replans,
             "first_plan_ms": plan_stats["first_plan_ms"],
@@ -1335,8 +1586,20 @@ def run_ab_experiment(
             "plan_share_pct": plan_share_val if plan_share_val is not None else "",
             "npc_min_gap_m": round(recorder.npc_gap_min, 3) if recorder.npc_gap_min is not None else "",
             "collisions_npc": count_npc_collisions(recorder.collisions),
+            **fp_cols,
+            **encounter_columns(recorder.npc_dist_min),
+            **nav_columns(recorder.poses, recorder.cmd_vels, recorder.workers_tr, recorder.collisions, route,
+                          npc_radius_m),
         })
 
+        row["box"] = box_val
+        row["mix"], row["worker_classes"] = mix_val, classes_val
+        row.update(npc_collisions_by_class(recorder.collisions))
+        try:
+            with open(os.path.join(out_dir, f"traces_{label}.jsonl"), "a") as f:
+                f.write(json.dumps(trace_record(run_id, recorder)) + "\n")
+        except OSError as exc:
+            rospy_mod.logwarn("Run %d: could not write the traces: %s", run_idx, exc)
         write_csv_row(csv_file, row)
         rows.append(row)
         rospy_mod.loginfo(
@@ -1375,6 +1638,25 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         help="Seeded protocol (ADR-019): run k resets '<scenario>?seed=<seed-base + k>'. Default: none, the bare scenario ID",
     )
     parser.add_argument("--first-index", type=int, default=1, help="Index of the first run (default: 1)")
+    parser.add_argument(
+        "--box",
+        action="store_true",
+        default=False,
+        help="Keep the draggable red box in the scene (reset message 'ID?seed=N&box=on', ADR-023). Needs --seed-base",
+    )
+    parser.add_argument(
+        "--mix",
+        choices=("realistic", "stress", "blind"),
+        default=None,
+        help="Workers who see the robot (reset message 'ID?seed=N&mix=<mix>', ADR-065): each worker's class is drawn from "
+             "the seed. Needs --seed-base. Default: none, every worker walks its script",
+    )
+    parser.add_argument(
+        "--strict-fingerprint",
+        action="store_true",
+        default=False,
+        help="A run whose start pose sees lidar hits that are not on the map is invalid (default: only flagged env_dirty)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1404,6 +1686,9 @@ def main() -> None:
             rospy_mod=rospy,
             seed_base=args.seed_base,
             first_index=args.first_index,
+            strict_fingerprint=args.strict_fingerprint,
+            box=args.box,
+            mix=args.mix,
         )
     except Exception as exc:
         rospy.logerr("A/B runner encountered fatal error: %s", exc)

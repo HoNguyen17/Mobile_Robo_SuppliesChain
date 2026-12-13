@@ -5,6 +5,7 @@
         "UnityEditor.TestRunner",
         "Warehouse.Ros",
         "Warehouse.Robot",
+        "Warehouse.Layout",
         "Unity.Robotics.ROSTCPConnector.Messages",
         "Unity.Robotics.ROSTCPConnector.MessageGeneration",
         "Warehouse.Physics"

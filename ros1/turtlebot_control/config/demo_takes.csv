@@ -1,0 +1,40 @@
+# ADR-070: the demo-video take list, fixed and committed before any take is recorded (Rosen, Tellex & Konidaris:
+# "Record All Trials"). scripts/demo_takes.py runs every row in order through ab_run.py, one take per row, and appends
+# each result to takes.csv; a take is never dropped or re-drawn. Seeds 8101-8105 are a fresh block, used by no ADR before.
+# A take that must be repeated (Unity crashed, ROS down) is run again with --from and keeps both rows in takes.csv.
+# Extra seeds chosen to show a contact may only be added as new rows whose note starts "selected:", so the caption says so.
+# Columns: act, scenario, mix (realistic | stress | blind, empty for a plain reset), seed (empty for a plain reset), note
+# (shown in the OBS caption).
+act,scenario,mix,seed,note
+1,S-06,realistic,8101,normal operation
+1,S-06,realistic,8102,normal operation
+1,S-06,realistic,8103,normal operation
+1,S-14,realistic,8101,normal operation
+1,S-14,realistic,8102,normal operation
+1,S-14,realistic,8103,normal operation
+1,S-07,realistic,8101,normal operation
+1,S-07,realistic,8102,normal operation
+1,S-07,realistic,8103,normal operation
+1,S-12,realistic,8101,normal operation
+1,S-12,realistic,8102,normal operation
+1,S-12,realistic,8103,normal operation
+2,S-13,realistic,8101,hard realistic case: blind corner
+2,S-13,realistic,8102,hard realistic case: blind corner
+2,S-13,realistic,8103,hard realistic case: blind corner
+2,S-13,realistic,8104,hard realistic case: blind corner
+2,S-13,realistic,8105,hard realistic case: blind corner
+2,S-04,realistic,8101,hard realistic case: crossing worker
+2,S-04,realistic,8102,hard realistic case: crossing worker
+2,S-04,realistic,8103,hard realistic case: crossing worker
+2,S-04,realistic,8104,hard realistic case: crossing worker
+2,S-04,realistic,8105,hard realistic case: crossing worker
+3,S-13,stress,8101,stress test: this worker never reacts; not a realistic rate
+3,S-13,stress,8102,stress test: this worker never reacts; not a realistic rate
+3,S-13,stress,8103,stress test: this worker never reacts; not a realistic rate
+3,S-13,stress,8104,stress test: this worker never reacts; not a realistic rate
+3,S-13,stress,8105,stress test: this worker never reacts; not a realistic rate
+4,S-00,,,human-driven worker (one driver who knows the robot): crossing
+4,S-00,,,human-driven worker (one driver who knows the robot): frontal approach in the aisle
+4,S-00,,,human-driven worker (one driver who knows the robot): stepping out at a rack end
+4,S-00,,,human-driven worker (one driver who knows the robot): standing then starting
+4,S-00,,,stop-function test: the driver steps in on purpose (not a rate)

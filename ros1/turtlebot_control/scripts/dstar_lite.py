@@ -1,7 +1,7 @@
-"""D* Lite incremental path planning and incremental grid inflation.
+"""D* Lite incremental search and incremental grid inflation.
 
-Pure Python, no ROS imports. Implements Koenig & Likhachev D* Lite (backward search,
-8-connected, octile heuristic) with incremental obstacle inflation and adaptive radii fallback.
+Pure Python, no ROS imports. Implements Koenig & Likhachev D* Lite (backward search from the goal, 8-connected, no
+corner cutting, octile heuristic, k_m for the moving start). The pipeline around it is in planner_core.py.
 """
 import heapq
 import math
@@ -14,6 +14,9 @@ from typing import Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tup
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from grid_planner import (  # noqa: E402
+    DIAGONAL,
+    STRAIGHT,
+    tie_costs,
     Grid,
     InflatedMaps,
     NoPath,
@@ -26,12 +29,7 @@ from grid_planner import (  # noqa: E402
 )
 
 OCCUPIED = 100
-
-# Exact tie-breaking: paths stay as optimal as astar's, because two different path
-# costs differ by roughly 3e-4 m or more for paths under 1000 cells, while the
-# rounding error is under 4e-7 m.
-STRAIGHT = 10**9
-DIAGONAL = 1414213562  # round(sqrt(2) * STRAIGHT)
+# STRAIGHT and DIAGONAL (integer step costs) come from grid_planner, so A* and D* Lite use exactly the same costs.
 
 
 # ---------------- 1. disc offsets ----------------
@@ -244,6 +242,9 @@ class DStarLite:
         self.expanded = 0
 
         n = self.width * self.height
+        self.tie = tie_costs(n)  # the same tie-breaking cost of entering a cell as A* (grid_planner.TIE)
+        # the same cell cost of entering a cell as A* (ADR-031): the grid's cost list, updated in place by CostView
+        self.cost = getattr(grid, "cost", None) or bytes(n)
         self.g = [float("inf")] * n
         self.rhs = [float("inf")] * n
         self.queued: Dict[int, Tuple[float, float]] = {}
@@ -273,6 +274,8 @@ class DStarLite:
         w, h = self.width, self.height
         cx, cy = u % w, u // w
         g = self.g
+        tie = self.tie
+        cost = self.cost
         best = float("inf")
 
         if 0 < cx < w - 1 and 0 < cy < h - 1:
@@ -280,44 +283,44 @@ class DStarLite:
             # 4 straight neighbours
             v = u - 1
             if data[v] == 0:
-                val = STRAIGHT + g[v]
+                val = STRAIGHT + tie[v] + cost[v] + g[v]
                 if val < best:
                     best = val
             v = u + 1
             if data[v] == 0:
-                val = STRAIGHT + g[v]
+                val = STRAIGHT + tie[v] + cost[v] + g[v]
                 if val < best:
                     best = val
             v = u - w
             if data[v] == 0:
-                val = STRAIGHT + g[v]
+                val = STRAIGHT + tie[v] + cost[v] + g[v]
                 if val < best:
                     best = val
             v = u + w
             if data[v] == 0:
-                val = STRAIGHT + g[v]
+                val = STRAIGHT + tie[v] + cost[v] + g[v]
                 if val < best:
                     best = val
 
             # 4 diagonal neighbours with no-corner-cutting check
             v = u - w - 1
             if data[v] == 0 and data[u - w] == 0 and data[u - 1] == 0:
-                val = DIAGONAL + g[v]
+                val = DIAGONAL + tie[v] + cost[v] + g[v]
                 if val < best:
                     best = val
             v = u - w + 1
             if data[v] == 0 and data[u - w] == 0 and data[u + 1] == 0:
-                val = DIAGONAL + g[v]
+                val = DIAGONAL + tie[v] + cost[v] + g[v]
                 if val < best:
                     best = val
             v = u + w - 1
             if data[v] == 0 and data[u + w] == 0 and data[u - 1] == 0:
-                val = DIAGONAL + g[v]
+                val = DIAGONAL + tie[v] + cost[v] + g[v]
                 if val < best:
                     best = val
             v = u + w + 1
             if data[v] == 0 and data[u + w] == 0 and data[u + 1] == 0:
-                val = DIAGONAL + g[v]
+                val = DIAGONAL + tie[v] + cost[v] + g[v]
                 if val < best:
                     best = val
             return best
@@ -335,8 +338,8 @@ class DStarLite:
                         diag = dx != 0 and dy != 0
                         if diag and (data[cy * w + nx] != 0 or data[ny * w + cx] != 0):
                             continue
-                        cost = DIAGONAL if diag else STRAIGHT
-                        val = cost + g[v]
+                        step = DIAGONAL if diag else STRAIGHT
+                        val = step + tie[v] + cost[v] + g[v]
                         if val < best:
                             best = val
             return best
@@ -365,15 +368,50 @@ class DStarLite:
                     res.append(ny * w + nx)
         return res
 
-    def update_vertex(self, u: int) -> None:
-        if u != self.goal:
-            self.rhs[u] = self._calc_rhs(u)
+    def _preds(self, u: int) -> Sequence[Tuple[int, int]]:
+        """(s, c(s, u)) for every free neighbour s with a legal edge s -> u (no corner cutting); none if u is blocked."""
+        data = self.grid.data
+        if data[u] != 0:
+            return ()
+        w, h = self.width, self.height
+        cx, cy = u % w, u // w
+        straight = STRAIGHT + self.tie[u] + self.cost[u]
+        diagonal = DIAGONAL + self.tie[u] + self.cost[u]
+        out = []
+        for dy in (-1, 0, 1):
+            ny = cy + dy
+            if not 0 <= ny < h:
+                continue
+            for dx in (-1, 0, 1):
+                if dx == 0 and dy == 0:
+                    continue
+                nx = cx + dx
+                if not 0 <= nx < w:
+                    continue
+                s = ny * w + nx
+                if data[s] != 0:
+                    continue
+                if dx and dy:
+                    if data[cy * w + nx] != 0 or data[ny * w + cx] != 0:
+                        continue
+                    out.append((s, diagonal))
+                else:
+                    out.append((s, straight))
+        return out
+
+    def _requeue(self, u: int) -> None:
+        """The queue part of UpdateVertex: u is in the queue exactly when it is inconsistent."""
         if self.g[u] != self.rhs[u]:
             k = self._calc_key(u)
             self.queued[u] = k
             heapq.heappush(self.heap, (k, u))
         else:
             self.queued.pop(u, None)
+
+    def update_vertex(self, u: int) -> None:
+        if u != self.goal:
+            self.rhs[u] = self._calc_rhs(u)
+        self._requeue(u)
 
     def cells_changed(self, cells: Iterable[int]) -> None:
         affected = set()
@@ -390,6 +428,13 @@ class DStarLite:
         self.start = cell
 
     def compute(self) -> bool:
+        """ComputeShortestPath of the optimized D* Lite (Koenig & Likhachev 2002, Fig. 4; ADR-028).
+
+        The same expansions in the same order as the basic version, but a neighbour's rhs is only recomputed from all
+        its successors when it depended on the expanded cell; an overconsistent expansion lowers it with one comparison.
+        """
+        g, rhs, goal = self.g, self.rhs, self.goal
+        inf = float("inf")
         while self.heap:
             # Drop stale heap entries from the top before comparing
             top_k, top_u = self.heap[0]
@@ -398,32 +443,37 @@ class DStarLite:
                 continue
 
             start_k = self._calc_key(self.start)
-            if not (top_k < start_k or self.rhs[self.start] != self.g[self.start]):
+            if not (top_k < start_k or rhs[self.start] != g[self.start]):
                 break
 
             k_old, u = heapq.heappop(self.heap)
-            if self.queued.get(u) != k_old:
-                continue
             k_new = self._calc_key(u)
             if k_old < k_new:
                 self.queued[u] = k_new
                 heapq.heappush(self.heap, (k_new, u))
-            elif self.g[u] > self.rhs[u]:
+            elif g[u] > rhs[u]:
                 self.expanded += 1
-                self.g[u] = self.rhs[u]
-                self.queued.pop(u, None)
-                for v in self._neighbours(u):
-                    self.update_vertex(v)
+                g[u] = gu = rhs[u]
+                del self.queued[u]
+                for s, c in self._preds(u):
+                    if s != goal and c + gu < rhs[s]:
+                        rhs[s] = c + gu
+                        self._requeue(s)
             else:
                 self.expanded += 1
-                self.g[u] = float("inf")
-                self.update_vertex(u)
-                for v in self._neighbours(u):
-                    self.update_vertex(v)
+                g_old = g[u]
+                g[u] = inf
+                for s, c in self._preds(u):
+                    if s != goal and rhs[s] == c + g_old:   # integer costs: the equality is exact
+                        rhs[s] = self._calc_rhs(s)
+                        self._requeue(s)
+                if u != goal:
+                    rhs[u] = self._calc_rhs(u)
+                self._requeue(u)
             if len(self.heap) > 4 * len(self.queued) + 1000:
-                self.heap = [(k, u) for u, k in self.queued.items()]
+                self.heap = [(k, v) for v, k in self.queued.items()]
                 heapq.heapify(self.heap)
-        return self.g[self.start] != float("inf")
+        return g[self.start] != inf
 
     def path_cells(self) -> Optional[List[int]]:
         if self.g[self.start] == float("inf"):
@@ -445,7 +495,7 @@ class DStarLite:
                 diag = nx != cx and ny != cy
                 if diag and (data[cy * w + nx] != 0 or data[ny * w + cx] != 0):
                     continue
-                c = (DIAGONAL if diag else STRAIGHT) + self.g[v]
+                c = (DIAGONAL if diag else STRAIGHT) + self.tie[v] + self.cost[v] + self.g[v]
                 if c < best_cost:
                     best_cost = c
                     best_v = v
@@ -457,294 +507,5 @@ class DStarLite:
         return path
 
 
-# ---------------- 4. DStarLitePlanner ----------------
-@dataclass
-class PlanStats:
-    radius: float
-    level: int
-    rebuilt: bool
-    expanded: int
-    changed_cells: int
-    ms: float
-    cpu_ms: float = 0.0
-    build_ms: float = 0.0
-    sync_ms: float = 0.0
-    cells_ms: float = 0.0
-    compute_ms: float = 0.0
-    path_ms: float = 0.0
-    format_ms: float = 0.0
-    raw_added: int = 0
-    raw_removed: int = 0
-
-
-@dataclass
-class _SearchState:
-    goal: Point
-    snap_distance: float
-    radii: Tuple[float, ...]
-    level: int
-    inc: IncrementalInflation
-    dstar: DStarLite
-    start_cell: int
-    goal_cell: int
-    last_probe: float
-
-
-class DStarLitePlanner:
-    """Incremental replanner with D* Lite, multi-stage adaptive inflation, and probe widening."""
-
-    def __init__(self, maps: InflatedMaps, widen_every: float = 5.0) -> None:
-        self.maps = maps
-        self.widen_every = widen_every
-        self.obstacle_cells: FrozenSet[Tuple[int, int]] = frozenset()
-        self.stats: Optional[PlanStats] = None
-        self._state: Optional[_SearchState] = None
-        self._lock = threading.Lock()
-        self._obs_lock = threading.Lock()
-
-    def set_obstacles(self, cells: Iterable[Tuple[int, int]]) -> None:
-        with self._obs_lock:
-            self.obstacle_cells = frozenset(cells)
-
-    def view_snapshot(self) -> Optional[Grid]:
-        with self._lock:
-            if self._state is None:
-                return None
-            inc = self._state.inc
-            return Grid(bytes(inc.blocked), inc.width, inc.height, inc.res, inc.ox, inc.oy)
-
-    def plan(
-        self,
-        start: Point,
-        goal: Point,
-        snap_distance: float,
-        radii: Sequence[float],
-        now: float = 0.0,
-    ) -> List[Point]:
-        # Read the obstacle frozenset under the small lock, then work without holding it
-        with self._obs_lock:
-            obs = self.obstacle_cells
-
-        with self._lock:
-            t0 = time.monotonic()
-            cpu0 = time.thread_time()
-            if not all(math.isfinite(v) for v in (*start, *goal)):
-                raise NoPath("start or goal is not a finite number")
-
-            radii_tuple = tuple(radii)
-            state = self._state
-            can_reuse = (
-                state is not None
-                and state.goal == goal
-                and state.snap_distance == snap_distance
-                and state.radii == radii_tuple
-            )
-
-            # Probe widening if operating at a narrower fallback radius
-            if can_reuse and state is not None and state.level > 0:
-                if now - state.last_probe >= self.widen_every:
-                    t_bld0 = time.perf_counter()
-                    wider_lvl = state.level - 1
-                    wider_r = radii_tuple[wider_lvl]
-                    w_inc = IncrementalInflation(self.maps.get(wider_r), wider_r)
-                    w_inc.sync(obs)
-                    w_s = nearest_free(w_inc.view, start[0], start[1], snap_distance)
-                    if w_s >= 0:
-                        w_reach = reachable_from(w_inc.view, w_s)
-                        w_g = nearest_free(w_inc.view, goal[0], goal[1], snap_distance, w_reach)
-                        if w_g >= 0:
-                            w_dsl = DStarLite(w_inc.view, w_s, w_g)
-                            build_ms = (time.perf_counter() - t_bld0) * 1000.0
-
-                            t_comp0 = time.perf_counter()
-                            comp_ok = w_dsl.compute()
-                            compute_ms = (time.perf_counter() - t_comp0) * 1000.0
-
-                            if comp_ok:
-                                t_path0 = time.perf_counter()
-                                cells = w_dsl.path_cells()
-                                path_ms = (time.perf_counter() - t_path0) * 1000.0
-
-                                if cells is not None:
-                                    self._state = _SearchState(
-                                        goal=goal,
-                                        snap_distance=snap_distance,
-                                        radii=radii_tuple,
-                                        level=wider_lvl,
-                                        inc=w_inc,
-                                        dstar=w_dsl,
-                                        start_cell=w_s,
-                                        goal_cell=w_g,
-                                        last_probe=now,
-                                    )
-                                    t_fmt0 = time.perf_counter()
-                                    path = self._format_path(w_inc.view, cells, start, goal, w_s, w_g)
-                                    format_ms = (time.perf_counter() - t_fmt0) * 1000.0
-
-                                    self.stats = PlanStats(
-                                        radius=wider_r,
-                                        level=wider_lvl,
-                                        rebuilt=True,
-                                        expanded=w_dsl.expanded,
-                                        changed_cells=0,
-                                        ms=(time.monotonic() - t0) * 1000.0,
-                                        cpu_ms=(time.thread_time() - cpu0) * 1000.0,
-                                        build_ms=build_ms,
-                                        sync_ms=0.0,
-                                        cells_ms=0.0,
-                                        compute_ms=compute_ms,
-                                        path_ms=path_ms,
-                                        format_ms=format_ms,
-                                        raw_added=w_inc.last_added,
-                                        raw_removed=w_inc.last_removed,
-                                    )
-                                    return path
-                    state.last_probe = now
-
-            # Incremental reuse attempt
-            if can_reuse and state is not None:
-                t_sync0 = time.perf_counter()
-                flipped = state.inc.sync(obs)
-                sync_ms = (time.perf_counter() - t_sync0) * 1000.0
-
-                if state.inc.view.data[state.goal_cell] == 0:
-                    t_cells0 = time.perf_counter()
-                    state.dstar.cells_changed(flipped)
-                    cells_ms = (time.perf_counter() - t_cells0) * 1000.0
-
-                    new_start = nearest_free(state.inc.view, start[0], start[1], snap_distance)
-                    if new_start < 0:
-                        # Fall through to narrower radii instead of raising NoPath
-                        start_lvl = state.level + 1
-                    else:
-                        if new_start != state.start_cell:
-                            state.dstar.move_start(new_start)
-                            state.start_cell = new_start
-                        prev_exp = state.dstar.expanded
-
-                        t_comp0 = time.perf_counter()
-                        comp_ok = state.dstar.compute()
-                        compute_ms = (time.perf_counter() - t_comp0) * 1000.0
-
-                        if comp_ok:
-                            t_path0 = time.perf_counter()
-                            cells = state.dstar.path_cells()
-                            path_ms = (time.perf_counter() - t_path0) * 1000.0
-
-                            if cells is not None:
-                                t_fmt0 = time.perf_counter()
-                                path = self._format_path(
-                                    state.inc.view,
-                                    cells,
-                                    start,
-                                    goal,
-                                    state.start_cell,
-                                    state.goal_cell,
-                                )
-                                format_ms = (time.perf_counter() - t_fmt0) * 1000.0
-
-                                self.stats = PlanStats(
-                                    radius=radii_tuple[state.level],
-                                    level=state.level,
-                                    rebuilt=False,
-                                    expanded=state.dstar.expanded - prev_exp,
-                                    changed_cells=len(flipped),
-                                    ms=(time.monotonic() - t0) * 1000.0,
-                                    cpu_ms=(time.thread_time() - cpu0) * 1000.0,
-                                    build_ms=0.0,
-                                    sync_ms=sync_ms,
-                                    cells_ms=cells_ms,
-                                    compute_ms=compute_ms,
-                                    path_ms=path_ms,
-                                    format_ms=format_ms,
-                                    raw_added=state.inc.last_added,
-                                    raw_removed=state.inc.last_removed,
-                                )
-                                return path
-                        # Route blocked at this level: fall back to narrower radii
-                        start_lvl = state.level + 1
-                else:
-                    # Goal became blocked by dynamic overlay: rebuild and re-snap
-                    start_lvl = 0
-            else:
-                start_lvl = 0
-
-            # Fresh build or fallback across radii
-            for lvl in range(start_lvl, len(radii_tuple)):
-                t_bld0 = time.perf_counter()
-                r = radii_tuple[lvl]
-                inc = IncrementalInflation(self.maps.get(r), r)
-                inc.sync(obs)
-                s_cell = nearest_free(inc.view, start[0], start[1], snap_distance)
-                if s_cell < 0:
-                    continue
-                reach = reachable_from(inc.view, s_cell)
-                g_cell = nearest_free(inc.view, goal[0], goal[1], snap_distance, reach)
-                if g_cell < 0:
-                    continue
-                dsl = DStarLite(inc.view, s_cell, g_cell)
-                build_ms = (time.perf_counter() - t_bld0) * 1000.0
-
-                t_comp0 = time.perf_counter()
-                comp_ok = dsl.compute()
-                compute_ms = (time.perf_counter() - t_comp0) * 1000.0
-
-                if comp_ok:
-                    t_path0 = time.perf_counter()
-                    cells = dsl.path_cells()
-                    path_ms = (time.perf_counter() - t_path0) * 1000.0
-
-                    if cells is not None:
-                        self._state = _SearchState(
-                            goal=goal,
-                            snap_distance=snap_distance,
-                            radii=radii_tuple,
-                            level=lvl,
-                            inc=inc,
-                            dstar=dsl,
-                            start_cell=s_cell,
-                            goal_cell=g_cell,
-                            last_probe=now,
-                        )
-                        t_fmt0 = time.perf_counter()
-                        path = self._format_path(inc.view, cells, start, goal, s_cell, g_cell)
-                        format_ms = (time.perf_counter() - t_fmt0) * 1000.0
-
-                        self.stats = PlanStats(
-                            radius=r,
-                            level=lvl,
-                            rebuilt=True,
-                            expanded=dsl.expanded,
-                            changed_cells=0,
-                            ms=(time.monotonic() - t0) * 1000.0,
-                            cpu_ms=(time.thread_time() - cpu0) * 1000.0,
-                            build_ms=build_ms,
-                            sync_ms=0.0,
-                            cells_ms=0.0,
-                            compute_ms=compute_ms,
-                            path_ms=path_ms,
-                            format_ms=format_ms,
-                            raw_added=inc.last_added,
-                            raw_removed=inc.last_removed,
-                        )
-                        return path
-
-            raise NoPath("No path found around obstacles")
-
-    def _format_path(
-        self,
-        grid: Grid,
-        cells: List[int],
-        start: Point,
-        goal: Point,
-        start_cell: int,
-        goal_cell: int,
-    ) -> List[Point]:
-        points = [cell_center(grid, c) for c in cells]
-        if start_cell == cell_index(grid, start[0], start[1]):
-            points[0] = (start[0], start[1])
-        else:
-            points.insert(0, (start[0], start[1]))
-        if goal_cell == cell_index(grid, goal[0], goal[1]):
-            points[-1] = (goal[0], goal[1])
-        return smooth(grid, points)
+# The planning pipeline around this search (inflation per radius, snapping, the radius ladder, smoothing) is shared
+# with A* and lives in planner_core.py (ADR-027): DStarLitePlanner = PlannerCore with DStarBackend.

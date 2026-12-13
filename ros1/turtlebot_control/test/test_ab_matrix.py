@@ -1,6 +1,8 @@
 """ab_matrix.py: cell order, top-ups, timeouts, resume, preflight, report (ADR-020). Pure Python, no ROS, no Unity."""
 import ast
+import contextlib
 import csv
+import io
 import json
 import os
 import signal
@@ -87,7 +89,7 @@ class FakeRunner:
         info = {
             "planner": a[a.index("--planner") + 1], "scenario": a[a.index("--scenario") + 1],
             "repeats": int(a[a.index("--repeats") + 1]), "first_index": int(a[a.index("--first-index") + 1]),
-            "seed_base": int(a[a.index("--seed-base") + 1]), "out": a[a.index("--out") + 1], "cmd": list(cmd),
+            "seed_base": int(a[a.index("--seed-base") + 1]) if "--seed-base" in a else None, "out": a[a.index("--out") + 1], "cmd": list(cmd),
             "attempt": int(os.path.basename(a[a.index("--out") + 1]).replace("attempt", "")),
             "n_calls": len(self.calls),
         }
@@ -142,7 +144,7 @@ class PureHelpersTest(unittest.TestCase):
 
     def test_estimate_and_timeout(self):
         self.assertAlmostEqual(ab_matrix.estimate_seconds(10, 20) / 3600.0, 10 * (120 + 20 * 50 * 1.1) / 3600.0)
-        self.assertEqual(ab_matrix.cell_timeout_s(20, 90.0), 120 + 120 + 20 * (90 + 7 + 15))
+        self.assertAlmostEqual(ab_matrix.cell_timeout_s(20, 90.0), 120 + 120 + 1.3 * 20 * (90 + 7 + 15))
         self.assertEqual(ab_matrix.cell_timeout_s(20, 90.0, override=600.0), 600.0)
 
     def test_next_attempt_plan_tops_up_with_fresh_indices(self):
@@ -253,6 +255,29 @@ class PreflightTest(unittest.TestCase):
         cfg = make_config(unchecked_layouts=["S-06"])
         self.assertEqual(self.preflight(cfg=cfg)["Layout S-06"].status, "WARN")
 
+    def test_the_layout_warning_carries_the_reason_from_the_layout_report(self):
+        cfg = make_config(unchecked_layouts=["S-06"], layout_notes={"S-06": "worker oncoming starts inside a rack"})
+        self.assertIn("inside a rack", self.preflight(cfg=cfg)["Layout S-06"].detail)
+
+    def test_new_config_takes_layout_checked_from_the_report_not_from_the_yaml(self):
+        import layout_check
+        spec = ab_run.load_scenario_spec()
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ab_matrix.parse_args(["--scenarios", "S-00c,S-06", "--layout-report", os.path.join(tmp, "none.json")])
+            cfg = ab_matrix.new_config(args, spec, types.SimpleNamespace())
+            self.assertEqual(cfg["unchecked_layouts"], ["S-00c", "S-06"])
+            self.assertIn("no layout report", cfg["layout_notes"]["S-06"])
+            report = {"source": "live /map", "scenarios_yaml_sha256": ab_matrix._sha256(spec.DEFAULT_YAML),
+                      "scenarios": {"S-00c": {"layout_checked": True, "problems": []},
+                                    "S-06": {"layout_checked": False, "problems": ["worker oncoming starts inside a rack"]}}}
+            path = os.path.join(tmp, "layout_report.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(report, f)
+            cfg = ab_matrix.new_config(ab_matrix.parse_args(["--scenarios", "S-00c,S-06", "--layout-report", path, "--strict"]),
+                                       spec, types.SimpleNamespace())
+            self.assertEqual(cfg["unchecked_layouts"], ["S-06"])
+            self.assertTrue(cfg["strict_fingerprint"])
+
     def test_format(self):
         text = ab_matrix.format_preflight(list(self.preflight().values()))
         self.assertIn("=== Preflight checklist ===", text)
@@ -284,6 +309,47 @@ class MatrixRunTest(unittest.TestCase):
             self.assertEqual(len(r.reports), 2)  # ab_report per scenario
             with open(os.path.join(tmp, "matrix_state.json"), "r", encoding="utf-8") as f:
                 self.assertEqual(len(json.load(f)["attempts"]), 4)
+
+    def test_runs_without_an_encounter_are_topped_up_until_n_have_one(self):
+        def behavior(info):
+            first = info["first_index"]
+            if info["attempt"] == 1:   # 5 runs, 2 with an encounter
+                return [row(i, encounter=1 if i in (2, 4) else 0) for i in range(first, first + info["repeats"])]
+            return [row(i, encounter=1) for i in range(first, first + info["repeats"])]
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(behavior, tmp, scenarios=["S-04"], planners=["astar"], encounter_required={"S-04": True})
+            self.assertEqual(m.run(), 0)
+            self.assertEqual(len(r.calls), 2)
+            second = r.calls[1]["cmd"]
+            self.assertEqual(second[second.index("--first-index") + 1], "6")
+            # 3 missing, 2 of 5 valid runs had an encounter (rate 0.4, floored at 0.5): ceil(3 / 0.5) = 6 runs
+            self.assertEqual(second[second.index("--repeats") + 1], "6")
+            text = open(os.path.join(tmp, "matrix_report.md"), encoding="utf-8").read()
+            self.assertNotIn("Incomplete cells", text)
+            with open(os.path.join(tmp, "data", "S-04", "astar_runs.csv"), encoding="utf-8", newline="") as f:
+                merged = list(csv.DictReader(f))
+            with open(os.path.join(tmp, "data_all", "S-04", "astar_runs.csv"), encoding="utf-8", newline="") as f:
+                everything = list(csv.DictReader(f))
+            self.assertEqual(len(merged), 8)          # what ab_report analyses: only runs with an encounter (2 + 6)
+            self.assertEqual({c["encounter"] for c in merged}, {"1"})
+            self.assertEqual(len(everything), 11)     # nothing is thrown away
+
+    def test_a_cell_that_cannot_get_encounters_gives_up_after_max_attempts_and_says_so(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(lambda info: [row(i, encounter=0) for i in range(info["first_index"], info["first_index"] + info["repeats"])],
+                               tmp, scenarios=["S-04"], planners=["astar"], encounter_required={"S-04": True}, max_attempts=2)
+            self.assertEqual(m.run(), 2)
+            self.assertEqual(len(r.calls), 2)
+            text = open(os.path.join(tmp, "matrix_report.md"), encoding="utf-8").read()
+            self.assertIn("Incomplete cells", text)
+            self.assertIn("had no encounter", text)
+
+    def test_a_scenario_that_needs_no_encounter_counts_every_valid_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(lambda info: [row(i, encounter=0) for i in range(info["first_index"], info["first_index"] + info["repeats"])],
+                               tmp, scenarios=["S-04"], planners=["astar"], encounter_required={"S-04": False})
+            self.assertEqual(m.run(), 0)
+            self.assertEqual(len(r.calls), 1)
 
     def test_invalid_runs_are_topped_up_with_fresh_indices_and_logged(self):
         def behavior(info):
@@ -343,6 +409,23 @@ class MatrixRunTest(unittest.TestCase):
             self.assertIn("Play mode", m.state["aborted"])
             self.assertIn("The matrix stopped early", open(os.path.join(tmp, "matrix_report.md"), encoding="utf-8").read())
 
+    def test_a_failed_stack_start_or_an_interrupt_does_not_use_up_an_attempt(self):
+        self.assertEqual(ab_matrix.counted_attempts([{"stack_failed": True}, {"interrupted": True}, {}, {"stack_failed": False}]), 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            # the first start fails (Unity not ready); the cell stops at once, and on resume it still has its whole budget
+            m, r = make_matrix(lambda info: [] if info["n_calls"] == 0 else all_valid(info), tmp,
+                               scenarios=["S-04"], planners=["astar"], max_attempts=1)
+            m.run()
+            self.assertEqual(len(r.calls), 1)
+            self.assertTrue(m.state["attempts"]["S-04|astar"][0]["stack_failed"])
+            m2 = ab_matrix.Matrix(make_config(scenarios=["S-04"], planners=["astar"], max_attempts=1), tmp, r, clock=r.clock,
+                                  goals={"S-04": (-3.75, -3.13)}, leg_timeouts={"S-04": 90.0})
+            m2.state = m.state
+            m2.interrupted = False
+            self.assertTrue(m2.run_cell(m2.cells[0]))
+            self.assertEqual(len(r.calls), 2)
+            self.assertEqual(ab_matrix.count_valid(m2.rows(m2.cells[0])), 5)
+
     def test_resume_skips_complete_cells_and_continues_the_rest(self):
         with tempfile.TemporaryDirectory() as tmp:
             holder = {}
@@ -366,12 +449,233 @@ class MatrixRunTest(unittest.TestCase):
             self.assertEqual(r2.calls[0]["attempt"], 2)
             self.assertTrue(r2.calls[0]["out"].endswith("attempt2"))
 
+    def test_strict_is_passed_to_every_attempt_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid, tmp, scenarios=["S-04"], planners=["astar"])
+            m.run()
+            self.assertNotIn("--strict-fingerprint", r.calls[0]["cmd"])
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid, tmp, scenarios=["S-04"], planners=["astar"], strict_fingerprint=True)
+            m.run()
+            self.assertIn("--strict-fingerprint", r.calls[0]["cmd"])
+
+    def test_the_interaction_is_passed_to_every_attempt_only_when_it_is_not_the_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid, tmp, scenarios=["S-04"], planners=["astar"])
+            m.run()
+            self.assertNotIn("--interaction", r.calls[0]["cmd"])
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid, tmp, scenarios=["S-04"], planners=["astar"], interaction="manoeuvre")
+            m.run()
+            cmd = r.calls[0]["cmd"]
+            self.assertEqual(cmd[cmd.index("--interaction") + 1], "manoeuvre")
+
+    def test_the_weight_table_is_passed_to_every_attempt_only_when_given(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid, tmp, scenarios=["S-04"], planners=["astar"], interaction="manoeuvre")
+            m.run()
+            self.assertNotIn("--manoeuvre-weights", r.calls[0]["cmd"])
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid, tmp, scenarios=["S-04"], planners=["astar"], interaction="manoeuvre",
+                               manoeuvre_weights="/w.json")
+            m.run()
+            cmd = r.calls[0]["cmd"]
+            self.assertEqual(cmd[cmd.index("--manoeuvre-weights") + 1], "/w.json")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ab_matrix.parse_args(["--manoeuvre-weights", "/w.json"])
+
+    def test_the_commitment_is_passed_to_every_attempt_only_when_given(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid, tmp, scenarios=["S-04"], planners=["astar"], interaction="manoeuvre")
+            m.run()
+            self.assertNotIn("--manoeuvre-commit", r.calls[0]["cmd"])
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid, tmp, scenarios=["S-04"], planners=["astar"], interaction="manoeuvre",
+                               manoeuvre_commit="hold,side,pivot,release")
+            m.run()
+            cmd = r.calls[0]["cmd"]
+            self.assertEqual(cmd[cmd.index("--manoeuvre-commit") + 1], "hold,side,pivot,release")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            ab_matrix.parse_args(["--manoeuvre-commit", "hold"])
+
     def test_dry_mode_passes_dry_runs_one_attempt_and_makes_no_ab_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             m, r = make_matrix(all_valid, tmp, scenarios=["S-04"], planners=["astar"], dry=True, repeats=3, max_attempts=1)
             self.assertEqual(m.run(), 0)
             self.assertIn("--dry", r.calls[0]["cmd"])
             self.assertEqual(r.reports, [])
+
+
+def all_valid_with_encounter(info):
+    return [row(i, encounter=1) for i in range(info["first_index"], info["first_index"] + info["repeats"])]
+
+
+def arm_config(**kw):
+    cfg = make_config(scenarios=["S-04"], planners=["astar"], repeats=10, box_arms=True, encounter_required={"S-04": True})
+    cfg.update(kw)
+    return cfg
+
+
+class MixTest(unittest.TestCase):
+    """ADR-065: a matrix runs one worker mix, passed to every cell."""
+
+    def test_every_cell_gets_the_mix_and_no_mix_adds_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid_with_encounter, tmp, scenarios=["S-04", "S-06"], planners=["astar"], repeats=3,
+                               mix="realistic")
+            self.assertEqual(m.run(), 0)
+            self.assertEqual(len(r.calls), 2)
+            for c in r.calls:
+                self.assertEqual(c["cmd"][c["cmd"].index("--mix") + 1], "realistic")
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid_with_encounter, tmp, scenarios=["S-04"], planners=["astar"], repeats=3)
+            self.assertEqual(m.run(), 0)
+            self.assertNotIn("--mix", r.calls[0]["cmd"])
+
+    def test_the_command_line_and_the_config(self):
+        self.assertIsNone(ab_matrix.parse_args([]).mix)
+        self.assertEqual(ab_matrix.parse_args(["--mix", "stress"]).mix, "stress")
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                ab_matrix.parse_args(["--mix", "stress", "--box-arms"])
+            with self.assertRaises(SystemExit):
+                ab_matrix.parse_args(["--mix", "mixed"])
+        spec = ab_run.load_scenario_spec()
+        cfg = ab_matrix.new_config(ab_matrix.parse_args(["--mix", "stress", "--scenarios", "S-06", "--layout-report",
+                                                         "/nonexistent/r.json"]), spec, types.SimpleNamespace())
+        self.assertEqual(cfg["mix"], "stress")
+        cfg = ab_matrix.new_config(ab_matrix.parse_args(["--scenarios", "S-06", "--layout-report", "/nonexistent/r.json"]),
+                                   spec, types.SimpleNamespace())
+        self.assertEqual(cfg["mix"], "")
+
+
+class BoxArmsTest(unittest.TestCase):
+    """The three S-04 arms (ADR-023): A seeded and box isolated, B seeded and box=on, C plain."""
+
+    def test_there_are_three_cells_for_astar_with_their_arm(self):
+        cells = ab_matrix.config_cells(arm_config())
+        self.assertEqual([(c.scenario, c.planner, c.arm) for c in cells], [("S-04", "astar", a) for a in "ABC"])
+        self.assertEqual([ab_matrix.cell_key(c) for c in cells], ["S-04|astar|A", "S-04|astar|B", "S-04|astar|C"])
+        self.assertEqual(ab_matrix.cell_dirname(cells[1]), "S-04_astar_B")
+        self.assertEqual(ab_matrix.cell_key(ab_matrix.Cell("S-04", "astar")), "S-04|astar")   # the ordinary matrix is unchanged
+
+    def test_each_arm_runs_with_its_own_protocol(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid_with_encounter, tmp, scenarios=["S-04"], planners=["astar"], repeats=10, box_arms=True,
+                               encounter_required={"S-04": True})
+            self.assertEqual(m.run(), 0)
+            self.assertEqual(len(r.calls), 3)
+            by_arm = {}
+            for c in r.calls:
+                arm = os.path.basename(os.path.dirname(c["out"])).rsplit("_", 1)[1]
+                by_arm[arm] = c["cmd"]
+            self.assertEqual(sorted(by_arm), ["A", "B", "C"])
+            self.assertIn("--seed-base", by_arm["A"])
+            self.assertNotIn("--box", by_arm["A"])
+            self.assertIn("--seed-base", by_arm["B"])
+            self.assertIn("--box", by_arm["B"])
+            self.assertNotIn("--seed-base", by_arm["C"])   # plain S-04: the bare scenario ID
+            self.assertNotIn("--box", by_arm["C"])
+            for arm in "ABC":
+                self.assertEqual(by_arm[arm][by_arm[arm].index("--repeats") + 1], "10")
+
+    def test_arm_c_needs_no_encounter_because_unity_publishes_no_workers_for_it(self):
+        need = {"S-04": True}
+        self.assertTrue(ab_matrix.arm_needs_encounter(ab_matrix.Cell("S-04", "astar", "A"), need))
+        self.assertTrue(ab_matrix.arm_needs_encounter(ab_matrix.Cell("S-04", "astar", "B"), need))
+        self.assertFalse(ab_matrix.arm_needs_encounter(ab_matrix.Cell("S-04", "astar", "C"), need))
+        with tempfile.TemporaryDirectory() as tmp:
+            def behavior(info):
+                arm = os.path.basename(os.path.dirname(info["out"])).rsplit("_", 1)[1]
+                return [row(i, encounter=0 if arm == "C" else 1) for i in range(info["first_index"], info["first_index"] + info["repeats"])]
+            m, r = make_matrix(behavior, tmp, scenarios=["S-04"], planners=["astar"], repeats=10, box_arms=True, encounter_required={"S-04": True})
+            self.assertEqual(m.run(), 0)
+            self.assertEqual(len(r.calls), 3)   # no top-up for C although none of its runs has an encounter
+
+    def test_the_report_has_the_permutation_table_for_a_vs_b_and_c_vs_b(self):
+        def arm_rows(offset, **kw):
+            return [row(i, sim_time_to_goal_s=40.0 + offset + 0.1 * i, driven_m=9.0, early_replans=2 + offset, encounter=1, **kw) for i in range(1, 7)]
+        cell_rows = {"S-04|astar|A": arm_rows(0.0), "S-04|astar|B": arm_rows(5.0), "S-04|astar|C": arm_rows(0.0)}
+        text = ab_matrix.build_report(arm_config(), cell_rows, {"attempts": {}}, [])
+        self.assertIn("## S-04 arms: the box effect and the protocol effect (ADR-023)", text)
+        self.assertIn("| Metric | A (n runs) | B | C | p (A vs B) | p (C vs B) |", text)
+        line = [l for l in text.splitlines() if l.startswith("| Time to goal (s)")][0]
+        cols = [c.strip() for c in line.strip("|").split("|")]
+        self.assertEqual(cols[1], "40.35 (n=6)")
+        self.assertEqual(cols[2], "45.35 (n=6)")
+        self.assertEqual(cols[3], "40.35 (n=6)")
+        self.assertEqual(cols[4], "0.002")   # 5 s apart with a spread of 0.5 s: the smallest possible p is 2 / 924
+        self.assertEqual(cols[5], "0.002")
+        draw = [l for l in text.splitlines() if l.startswith("| Driven distance")][0]
+        self.assertTrue(draw.strip().endswith("| 1.000 | 1.000 |"))     # identical samples: p = 1
+        self.assertIn("Outcomes: A: 6/6 succeeded", text)
+        self.assertIn("S-04 arm A", text)
+
+    def test_an_arm_without_data_shows_dashes_not_a_crash(self):
+        text = ab_matrix.build_report(arm_config(), {}, {"attempts": {}}, [])
+        line = [l for l in text.splitlines() if l.startswith("| Time to goal (s)")][0]
+        self.assertIn("| — | — | — | - | - |", line)
+
+    def test_the_arms_write_their_merged_csv_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            m, r = make_matrix(all_valid_with_encounter, tmp, scenarios=["S-04"], planners=["astar"], repeats=4, box_arms=True,
+                               encounter_required={"S-04": True})
+            self.assertEqual(m.run(), 0)
+            for arm in "ABC":
+                self.assertTrue(os.path.exists(os.path.join(tmp, "data", "S-04", "astar_arm%s_runs.csv" % arm)), arm)
+            self.assertEqual(r.reports, [])   # no ab_report in the arms mode
+
+    def test_command_line_defaults_for_the_arms(self):
+        args = ab_matrix.parse_args(["--box-arms"])
+        self.assertEqual((args.planners, args.repeats, args.box_arms), ("astar", 10, True))
+        args = ab_matrix.parse_args([])
+        self.assertEqual((args.planners, args.repeats, args.box_arms), ("astar,dstar", 20, False))
+        self.assertEqual(ab_matrix.parse_args(["--box-arms", "--repeats", "6"]).repeats, 6)
+
+    def test_new_config_for_the_arms(self):
+        spec = ab_run.load_scenario_spec()
+        cfg = ab_matrix.new_config(ab_matrix.parse_args(["--box-arms", "--layout-report", "/nonexistent/r.json"]), spec, types.SimpleNamespace())
+        self.assertEqual((cfg["scenarios"], cfg["planners"], cfg["repeats"], cfg["box_arms"]), (["S-04"], ["astar"], 10, True))
+        self.assertTrue(cfg["encounter_required"]["S-04"])
+
+    def test_the_comparison_uses_the_exact_permutation_test(self):
+        import ab_report
+        a = [1.0, 2.0, 3.0, 4.0]
+        b = [10.0, 11.0, 12.0, 13.0]
+        rows = ab_matrix.arm_comparison({"A": [row(i, sim_time_to_goal_s=v, encounter=1) for i, v in enumerate(a, 1)],
+                                         "B": [row(i, sim_time_to_goal_s=v, encounter=1) for i, v in enumerate(b, 1)],
+                                         "C": []}, {"A": True, "B": True, "C": False})
+        first = rows[0]
+        self.assertEqual(first["p_a_b"], ab_report.permutation_test_means(a, b))
+        self.assertAlmostEqual(first["p_a_b"], 2 / 70.0)
+        self.assertIsNone(first["p_c_b"])
+        self.assertEqual(first["n"], {"A": 4, "B": 4, "C": 0})
+
+    def test_runs_that_failed_are_not_in_the_time_samples_and_runs_without_an_encounter_not_in_a_or_b(self):
+        rows = [row(1, sim_time_to_goal_s=30.0, encounter=1), row(2, "timeout", sim_time_to_goal_s=90.0, encounter=1),
+                row(3, sim_time_to_goal_s=50.0, encounter=0), row(4, "invalid", "x", sim_time_to_goal_s=1.0, encounter=1)]
+        self.assertEqual(ab_matrix.arm_samples(rows, True, "sim_time_to_goal_s", True), [30.0])
+        self.assertEqual(ab_matrix.arm_samples(rows, False, "sim_time_to_goal_s", True), [30.0, 50.0])
+        self.assertEqual(ab_matrix.arm_samples(rows, True, "early_replans", False), [2.0, 2.0])
+
+
+class EncounterCountTest(unittest.TestCase):
+    def test_counting_and_planning(self):
+        rows = [row(1, encounter=1), row(2, encounter=0), row(3, "invalid", "x", encounter=1), row(4, encounter=1)]
+        self.assertEqual(ab_matrix.count_counted(rows), 3)
+        self.assertEqual(ab_matrix.count_counted(rows, True), 2)
+        self.assertEqual(ab_matrix.next_attempt_plan(rows, 3, True), (5, 2))   # 1 missing, rate 2 of 3 -> ceil(1 / 0.667) = 2
+        self.assertIsNone(ab_matrix.next_attempt_plan(rows, 2, True))
+        self.assertIsNone(ab_matrix.next_attempt_plan(rows, 3, False))
+        self.assertEqual(ab_matrix.next_attempt_plan([], 20, True), (1, 20))
+
+    def test_the_summary_of_an_encounter_cell_is_about_the_runs_with_an_encounter(self):
+        rows = [row(1, encounter=1), row(2, encounter=0), row(3, encounter=1, collisions_npc=1, collisions=1)]
+        s = ab_matrix.summarize_cell(rows, 2, need_encounter=True)
+        self.assertEqual((s["valid"], s["valid_all"], s["no_encounter"], s["encounters"]), (2, 3, 1, 2))
+        self.assertEqual(s["success_rate"], 1.0)
+        plain = ab_matrix.summarize_cell(rows, 2)
+        self.assertEqual((plain["valid"], plain["no_encounter"]), (3, 0))
 
 
 class ReportTest(unittest.TestCase):
@@ -413,8 +717,22 @@ class ReportTest(unittest.TestCase):
         cfg = make_config(scenarios=["S-04"], planners=["astar"], unchecked_layouts=["S-04"], dry=True)
         text = self.build({"S-04|astar": self.rows_for()[:2]}, cfg=cfg)
         self.assertIn("Incomplete cells", text)
-        self.assertIn("Layout not checked in Unity (U3):** S-04", text)
+        self.assertIn("Layout not verified by `layout_check.py`:** S-04", text)
         self.assertIn("DRY RUN", text)
+
+    def test_a_cell_with_dirty_start_poses_is_flagged_env_dirty_and_keeps_its_runs(self):
+        dirty = [row(i, env_dirty=1, env_kept_median=14) for i in range(1, 6)]
+        s = ab_matrix.summarize_cell(dirty, 5)
+        self.assertEqual((s["env_dirty"], s["env_dirty_runs"], s["env_measured"], s["env_kept_median"], s["valid"]), (True, 5, 5, 14.0, 5))
+        clean = ab_matrix.summarize_cell([row(i, env_dirty=0, env_kept_median=0) for i in range(1, 6)], 5)
+        self.assertFalse(clean["env_dirty"])
+        unknown = ab_matrix.summarize_cell(self.rows_for(), 5)  # rows without a fingerprint: not measured is not clean
+        self.assertEqual((unknown["env_measured"], unknown["env_dirty"]), (0, False))
+        text = self.build({"S-00c|astar": dirty, "S-00c|dstar": [row(i, env_dirty=0, env_kept_median=0) for i in range(1, 6)]})
+        self.assertIn("`env_dirty` cells", text)
+        self.assertIn("S-00c/astar (5 of 5 runs, median 14.0 hits)", text)
+        self.assertNotIn("S-00c/dstar (", text)
+        self.assertIn("| 5 / 5 |", text)
 
     def test_invalid_runs_are_summarised_by_reason(self):
         text = self.build({}, invalid=[{"reason": "no worker seen"}, {"reason": "no worker seen"}, {"reason": "settle movement"}])

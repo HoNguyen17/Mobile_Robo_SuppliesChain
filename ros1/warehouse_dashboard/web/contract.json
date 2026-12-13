@@ -1,0 +1,188 @@
+{
+  "contract": 1,
+  "adr": "docs/ADR-072-operator-dashboard-contract.md",
+  "units": "robot metres, frame map, simulation seconds (/clock)",
+  "grammar": "field spec: [?]base[|null]. ? = may be missing; |null = may be null. base: string, number, integer, boolean, object, array, any, enum(a|b|c), [def] = list of def, [string] / [integer] / [number] = list of that type, {def} = object of def",
+  "endpoints": {
+    "rosbridge": "ws://127.0.0.1:9090",
+    "fake": "ws://127.0.0.1:9091",
+    "page": "http://127.0.0.1:8000/"
+  },
+  "topics": [
+    {"name": "/map", "type": "nav_msgs/OccupancyGrid", "dir": "sub", "throttle_ms": 0, "once": true},
+    {"name": "/robot/pose", "type": "geometry_msgs/PoseStamped", "dir": "sub", "throttle_ms": 100, "queue_length": 1},
+    {"name": "/planned_path", "type": "nav_msgs/Path", "dir": "sub", "throttle_ms": 0},
+    {"name": "/sim/workers", "type": "std_msgs/String", "dir": "sub", "throttle_ms": 150, "queue_length": 1, "json": "sim_workers"},
+    {"name": "/sim/npc_poses", "type": "geometry_msgs/PoseArray", "dir": "sub", "throttle_ms": 150, "queue_length": 1, "fallback": true},
+    {"name": "/sim/collision", "type": "std_msgs/String", "dir": "sub", "throttle_ms": 0, "json": "sim_collision"},
+    {"name": "/nav/leg_result", "type": "std_msgs/String", "dir": "sub", "throttle_ms": 0, "json": "leg_result"},
+    {"name": "/mission/state", "type": "std_msgs/String", "dir": "sub", "throttle_ms": 500, "queue_length": 1, "json": "mission_state", "rate_hz": 1},
+    {"name": "/mission/events", "type": "std_msgs/String", "dir": "sub", "throttle_ms": 0, "json": "mission_event"},
+    {"name": "/mission/ack", "type": "std_msgs/String", "dir": "sub", "throttle_ms": 0, "json": "mission_ack"},
+    {"name": "/mission/eta", "type": "std_msgs/String", "dir": "sub", "throttle_ms": 0, "json": "mission_eta", "optional": true},
+    {"name": "/mission/add_task", "type": "std_msgs/String", "dir": "pub", "json": "add_task", "cmd": "add_task"},
+    {"name": "/mission/cancel", "type": "std_msgs/String", "dir": "pub", "json": "cancel", "cmd": "cancel"},
+    {"name": "/mission/clear", "type": "std_msgs/String", "dir": "pub", "json": "clear", "cmd": "clear"},
+    {"name": "/mission/resume", "type": "std_msgs/String", "dir": "pub", "json": "resume", "cmd": "resume"},
+    {"name": "/scene/load", "type": "std_msgs/String", "dir": "pub", "json": "scene_load", "cmd": "scene_load"}
+  ],
+  "limits": {
+    "max_picks_per_task": 3,
+    "max_stops_per_task": 8,
+    "max_queue": 20,
+    "events_tail": 50,
+    "done_tail": 20,
+    "ack_timeout_task_s": 5,
+    "ack_timeout_scene_s": 20,
+    "unity_ack_timeout_s": 5,
+    "min_tasks_for_rate": 20,
+    "close_pass_gap_m": 0.10,
+    "personal_gap_m": 0.5,
+    "robot_radius_m": 0.257
+  },
+  "schemas": {
+    "stop": {
+      "kind": "enum(pick|via|drop)",
+      "slot": "?string",
+      "dropoff": "?string",
+      "x": "?number",
+      "y": "?number"
+    },
+    "waypoint": {"x": "number", "y": "number", "dwell_s": "?number"},
+    "pose": {"x": "number", "y": "number", "yaw": "number"},
+    "scene_worker": {
+      "name": "string",
+      "worker_class": "enum(auto|reactive|distracted|non-reactive)",
+      "speed_mps": "?number",
+      "radius_m": "?number",
+      "mode": "?enum(once|pingpong)",
+      "start_trigger": "?enum(reset|robot_departs)",
+      "start_delay_s": "?number",
+      "waypoints": "[waypoint]"
+    },
+    "scene_obstacle": {
+      "name": "?string",
+      "kind": "enum(pallet|cart|box)",
+      "x": "number",
+      "y": "number",
+      "yaw": "?number",
+      "length_m": "?number",
+      "width_m": "?number",
+      "height_m": "?number"
+    },
+    "scene": {
+      "schema": "integer",
+      "scene_id": "string",
+      "name": "?string",
+      "seed": "?integer",
+      "mix": "?enum(none|realistic|stress|blind)",
+      "robot": "?{pose}",
+      "workers": "?[scene_worker]",
+      "obstacles": "?[scene_obstacle]"
+    },
+    "add_task": {
+      "req_id": "string",
+      "client_id": "string",
+      "stops": "[stop]",
+      "category": "?enum(Standard|Heavy|Fragile)"
+    },
+    "cancel": {"req_id": "string", "client_id": "string", "task_id": "?integer", "all": "?boolean"},
+    "clear": {"req_id": "string", "client_id": "string"},
+    "resume": {"req_id": "string", "client_id": "string"},
+    "scene_load": {
+      "req_id": "string",
+      "client_id": "string",
+      "scene": "?{scene}",
+      "preset": "?string",
+      "force": "?boolean"
+    },
+    "mission_ack": {
+      "req_id": "string",
+      "cmd": "enum(add_task|cancel|clear|resume|scene_load)",
+      "ok": "boolean",
+      "task_id": "?integer|null",
+      "error": "string"
+    },
+    "task": {
+      "task_id": "integer",
+      "req_id": "?string",
+      "category": "string",
+      "stops": "[stop]",
+      "stop_index": "?integer",
+      "leg_started_t": "?number|null"
+    },
+    "done_task": {
+      "task_id": "integer",
+      "category": "?string",
+      "stops": "[stop]",
+      "outcome": "enum(success|fail)",
+      "fail_reason": "string",
+      "duration_s": "number",
+      "collisions": "integer",
+      "min_clearance_m": "?number|null",
+      "path_length_m": "?number|null"
+    },
+    "kpi": {
+      "tasks_done": "integer",
+      "tasks_success": "integer",
+      "tasks_fail": "integer",
+      "collisions": "integer",
+      "collision_tasks": "integer",
+      "collisions_by_tag": "object",
+      "min_clearance_m": "number|null",
+      "busy_s": "number"
+    },
+    "mission_event": {
+      "seq": "integer",
+      "t": "number",
+      "type": "string",
+      "layer": "enum(robot|site|mission)",
+      "text": "string",
+      "x": "?number|null",
+      "y": "?number|null",
+      "task_id": "?integer|null",
+      "other_tag": "?string",
+      "worker_class": "?string"
+    },
+    "mission_state": {
+      "contract": "integer",
+      "source": "enum(live|mock|replay)",
+      "t": "number",
+      "state": "string",
+      "paused": "boolean",
+      "pause_reason": "string",
+      "unity_busy": "boolean",
+      "scene_id": "string|null",
+      "scene": "{scene}|null",
+      "active": "{task}|null",
+      "carried": "[integer]",
+      "queue": "[task]",
+      "done": "[done_task]",
+      "kpi": "{kpi}",
+      "events_tail": "[mission_event]"
+    },
+    "mission_eta": {
+      "task_id": "?integer|null",
+      "leg": "?string",
+      "eta_s": "number",
+      "lo_s": "number",
+      "hi_s": "number",
+      "planned_m": "?number",
+      "corners": "?any",
+      "band": "?any",
+      "coverage": "?number",
+      "model": "string",
+      "note": "string"
+    },
+    "sim_worker": {"id": "string", "class": "string", "x": "number", "y": "number", "yaw": "number", "v": "number"},
+    "sim_workers": {"t": "number", "frame": "string", "workers": "[sim_worker]"},
+    "sim_collision": {
+      "other_tag": "enum(Wall|Shelf|Obstacle|NPC)",
+      "sim_time_s": "number",
+      "x": "number",
+      "y": "number",
+      "worker_class": "?string"
+    },
+    "leg_result": {"outcome": "string", "reason": "?string"}
+  }
+}

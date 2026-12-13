@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "note": "Demo of 2026-12-15 (docs/meetings/2026-12-15-demo/README.md), operations scene only: placed in place of the walkway workers by a seeded reset naming a scenario below with mix blind (workers who never look at the robot), found through ScenarioLoader.opsSpecFiles. Every worker is set off by the robot's position, so every take meets them at the same places. OPS-DEMO-WEEK: one drive from home west along the aisle between the middle and bottom rows to (-3.30, -1.45), with one encounter for each of the week's changes: a worker who steps out of the gap at x = 0 and crosses to the south half of the aisle while still beyond the lidar's 3.5 m, so the robot first sees them walking towards it (the tracker decides once whether a person is head-on or crossing: draft 3 saw them still crossing and planned no lane change), and walks towards the robot 0.3 m south of its line, stops for 3 s at x 1.9 while the robot is stepping aside (as if checking a shelf: the robot keeps its step while they stand ahead, ADR-089) and walks on (each keeps to their right: the robot, heading west, steps north, and they meet in the open stretch between the rack columns at x 1.25 and 3.75), then on to the aisle's east end, away from every gap where the robot might wait (ADR-089), a worker who comes out of the bottom gap at x = 0 and stops beside the path ahead (ADR-099), a picker standing at the bottom gap at x = -2.5 who walks across the aisle in front of the robot (ADR-097), then the arrival (ADR-091, ADR-095). OPS-DEMO-ONCOMING: the first encounter alone, for the box-3 delivery. Checked by ros1/warehouse_eval/test/test_ops_demo.py.",
+  "scenarios": [
+    {
+      "id": "OPS-DEMO-WEEK",
+      "name": "Operations scene demo: the week's motion changes in one drive",
+      "goal": {"x": -3.3, "y": -1.45},
+      "workers": [
+        {"name": "oncoming_reader", "speed_mps": 0.5, "radius_m": 0.15, "mode": "once", "start_trigger": "robot_within",
+         "start_delay_s": 0.0, "start_jitter_s": 0.0, "trigger_m": 4.7, "trigger_jitter_m": 0.0,
+         "trigger_x": 0.0, "trigger_y": 0.0, "trigger_dx": 0.0, "trigger_dy": 0.0,
+         "waypoints": [{"x": 0.0, "y": -0.3, "dwell_s": 0.0}, {"x": 0.0, "y": -1.75, "dwell_s": 0.0}, {"x": 1.9, "y": -1.75, "dwell_s": 3.0},
+                       {"x": 4.3, "y": -1.75, "dwell_s": 0.0}]},
+        {"name": "stops_beside", "speed_mps": 0.5, "radius_m": 0.15, "mode": "once", "start_trigger": "robot_passes",
+         "start_delay_s": 0.0, "start_jitter_s": 0.0, "trigger_m": 0.0, "trigger_jitter_m": 0.0,
+         "trigger_x": 1.6, "trigger_y": -1.4, "trigger_dx": -1.0, "trigger_dy": 0.0,
+         "waypoints": [{"x": 0.0, "y": -2.95, "dwell_s": 0.0}, {"x": 0.0, "y": -2.0, "dwell_s": 0.0}]},
+        {"name": "picker_starts", "speed_mps": 0.5, "radius_m": 0.15, "mode": "once", "start_trigger": "robot_passes",
+         "start_delay_s": 0.0, "start_jitter_s": 0.0, "trigger_m": 0.0, "trigger_jitter_m": 0.0,
+         "trigger_x": -1.3, "trigger_y": -1.4, "trigger_dx": -1.0, "trigger_dy": 0.0,
+         "waypoints": [{"x": -2.5, "y": -2.15, "dwell_s": 0.0}, {"x": -2.5, "y": -0.3, "dwell_s": 0.0}]}
+      ]
+    },
+    {
+      "id": "OPS-DEMO-ONCOMING",
+      "name": "Operations scene demo: a worker steps out and walks towards the robot without looking",
+      "workers": [
+        {"name": "oncoming_reader", "speed_mps": 0.5, "radius_m": 0.15, "mode": "once", "start_trigger": "robot_within",
+         "start_delay_s": 0.0, "start_jitter_s": 0.0, "trigger_m": 4.6, "trigger_jitter_m": 0.0,
+         "trigger_x": 0.0, "trigger_y": 0.0, "trigger_dx": 0.0, "trigger_dy": 0.0,
+         "waypoints": [{"x": 0.0, "y": -0.3, "dwell_s": 0.0}, {"x": 0.0, "y": -1.75, "dwell_s": 0.0},
+                       {"x": 4.3, "y": -1.75, "dwell_s": 0.0}]}
+      ]
+    }
+  ]
+}

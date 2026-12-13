@@ -4,9 +4,10 @@
 Note: The grid is synthetic, so the numbers compare planners and are not simulation results.
 
 Three planners are evaluated on identical inputs and trajectories:
-  A = overlay + inflate the whole map + plan_inflated (what astar_planner does today)
-  B = plan_inflated on IncrementalInflation.view
-  C = DStarLitePlanner
+  A = overlay + inflate the whole map + plan_inflated (what astar_planner did before ADR-027; for reference only)
+  B = AStarGridPlanner: A* in the shared pipeline of planner_core.py (what astar_planner does since ADR-027)
+  C = DStarLitePlanner: D* Lite in the same pipeline (what dstar_planner does)
+B against C is the fair comparison: everything but the search is the same code.
 """
 import argparse
 import csv
@@ -17,7 +18,8 @@ import time
 from typing import Dict, List, Optional, Set, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from dstar_lite import DStarLitePlanner, IncrementalInflation  # noqa: E402
+from dstar_lite import IncrementalInflation  # noqa: E402
+from planner_core import AStarGridPlanner, DStarLitePlanner  # noqa: E402
 from grid_planner import (  # noqa: E402
     Grid,
     InflatedMaps,
@@ -291,7 +293,7 @@ def main() -> None:
 
     # Initialize planners
     planner_C = DStarLitePlanner(maps)
-    inc_B = IncrementalInflation(maps.get(args.radius), args.radius)
+    planner_B = AStarGridPlanner(maps)
 
     trail: List[Tuple[Set[Tuple[int, int]], float]] = []
     curr_robot_pos = start_pos
@@ -344,10 +346,10 @@ def main() -> None:
         path_A = plan_inflated(inflated_A, curr_robot_pos, goal_pos, snap_distance)
         ms_A = (time.perf_counter() - t_start) * 1000.0
 
-        # Benchmark Planner B (IncrementalInflation view + plan_inflated)
+        # Benchmark Planner B (A* in the shared pipeline, ADR-027)
         t_start = time.perf_counter()
-        inc_B.sync(active_obstacles)
-        path_B = plan_inflated(inc_B.view, curr_robot_pos, goal_pos, snap_distance)
+        planner_B.set_obstacles(active_obstacles)
+        path_B = planner_B.plan(curr_robot_pos, goal_pos, snap_distance, [args.radius], now=sim_time)
         ms_B = (time.perf_counter() - t_start) * 1000.0
 
         # Benchmark Planner C (DStarLitePlanner)

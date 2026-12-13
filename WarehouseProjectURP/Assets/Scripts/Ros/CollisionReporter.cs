@@ -32,6 +32,7 @@ public class CollisionReporter : MonoBehaviour
 
     private ROSConnection ros;
     private DiffDriveController drive;
+    private ManipulatorCarrier carrier;      // only on the robot of the operations scene (ADR-085)
     private CollisionBook book;
     private bool tipped;
     private readonly List<Transform> chain = new List<Transform>();   // reused by TaggedObject
@@ -40,6 +41,7 @@ public class CollisionReporter : MonoBehaviour
     void Start()
     {
         drive = GetComponent<DiffDriveController>();
+        carrier = GetComponent<ManipulatorCarrier>();
         book = new CollisionBook(debounceSeconds);
         ros = ROSConnection.GetOrCreateInstance();
         ros.RegisterPublisher<StringMsg>(topic);
@@ -75,13 +77,39 @@ public class CollisionReporter : MonoBehaviour
 
         // The tag and the "same object" of the debounce belong to the tagged object, not to the leaf collider.
         Transform hit = TaggedObject(other);
+        // ADR-085 (teammate's port): the gripper jaws and the cargo tray touch the box on purpose while handling it.
+        if (carrier != null && carrier.IsManipulating && hit.name.StartsWith("WarehouseCargoBox") &&
+            IsManipulatorGripperOrTray(contact.thisCollider))
+            return;
+
         double now = Time.timeAsDouble;
         if (!book.ShouldReport(hit.GetInstanceID(), now)) return;
 
         Pose2D at = RosConversions.ToMapPose(contact.point, 0f, transform.lossyScale.x);
-        string json = CollisionBook.ToJson(CollisionBook.OtherTag(hit.tag), now, at.X, at.Y);
+        string otherTag = CollisionBook.OtherTag(hit.tag);
+        // ADR-065: a worker contact names the worker's class (non-reactive for every scripted worker)
+        NpcMover worker = otherTag == "NPC" ? hit.GetComponentInParent<NpcMover>() : null;
+        string workerClass = worker != null ? worker.WorkerClass : null;
+        if (workerClass == null && otherTag == "NPC")
+        {
+            // ADR-071: the human-driven worker has no NpcMover. Explicit != null, not ?., which skips Unity's
+            // destroyed-object check.
+            HumanAvatar human = hit.GetComponentInParent<HumanAvatar>();
+            if (human != null) workerClass = human.WorkerClass;
+        }
+        string json = CollisionBook.ToJson(otherTag, now, at.X, at.Y, workerClass);
         ros.Publish(topic, new StringMsg(json));
         Debug.LogWarning("CollisionReporter: " + json + " (" + hit.name + ")", this);
+    }
+
+    private static bool IsManipulatorGripperOrTray(Collider col)
+    {
+        if (col == null) return false;
+        for (Transform t = col.transform; t != null; t = t.parent)
+        {
+            if (t.name.StartsWith("Gripper_Finger_") || t.name == "Manipulator_CargoTray") return true;
+        }
+        return false;
     }
 
     /// <summary>

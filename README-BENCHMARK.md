@@ -24,10 +24,15 @@ The **A/B Benchmark Suite** is an autonomous test harness designed to execute re
 | `WarehouseProjectURP/Assets/Scripts/Ros/Editor/DstarLaunchMenu.cs` | Unity Editor menu item (`Warehouse > 1D. Launch ROS System with D* Lite (WSL)`) for interactive testing. |
 | `WarehouseProjectURP/Assets/Scripts/Ros/Editor/AbBenchmarkMenu.cs` | Unity Editor menu integration (`Warehouse > A-B Test`) driving automated benchmarking from the Editor. |
 | `ros1/turtlebot_control/scripts/ab_batch.py` | Supervisory batch orchestrator managing ROS lifecycle, subprocess supervision, watchdog gates, and report dispatch. |
-| `ros1/turtlebot_control/scripts/ab_run.py` | Single-stack test runner managing `/sim/reset_scenario` resets, settle immobility checks, goal dispatch, and 45-column CSV capture. With `--seed-base` it uses the seeded reset protocol and records the worker gap (ADR-019). |
+| `ros1/turtlebot_control/scripts/ab_run.py` | Single-stack test runner managing `/sim/reset_scenario` resets, settle immobility checks, goal dispatch, and 52-column CSV capture (`ab_run.CSV_COLUMNS`). With `--seed-base` it uses the seeded reset protocol and records the worker gap (ADR-019). |
 | `ros1/turtlebot_control/scripts/ab_report.py` | Offline report generator generating `report.html` (interactive SVG charts) and `report.md` comparison tables, plus an exact two-sided permutation test on means (`permutation_test_means`). |
 | `ros1/turtlebot_control/test/test_ab_tools.py` | Unit tests for `ab_run.py` metrics collection and `ab_report.py` table/footnote generation and the permutation test. |
 | `docs/benchmark-data/` | Tracked copy of session `20261026_214123` (CSVs, `meta_*.json`, reports, redacted `handoff.txt`). See its `README.md`. |
+| `ros1/turtlebot_control/scripts/planner_node.py`, `planner_core.py` | The one planner node and pipeline both planners share; `astar_planner.py` / `dstar_planner.py` only choose the search (ADR-027). |
+| `run_all.bat`, `ros1/turtlebot_control/scripts/run_all.py` | The whole milestone 3 campaign in one command: archive, live check, matrix, analysis, deck; resumes (ADR-025). |
+| `ros1/turtlebot_control/scripts/ab_analyze.py` | Analysis of a matrix from the raw attempt CSVs: validity, success, collisions, worker gap, time vs S-00c, deadlocks, replans, paired tests by seed, approach-C rules, S-04 target; `report.md`, `summary.csv`, `paired_tests.csv`, figures (ADR-025). |
+| `ros1/turtlebot_control/scripts/ab_recommend.py` | The recommendation A\* or D\* Lite with a fixed decision procedure, confidence, what could change it, and where approach C is needed (ADR-026). |
+| `ros1/turtlebot_control/scripts/build_deck.py`, `ros1/turtlebot_control/deck_template/` | The teacher deck (.pptx) from the analysis, in the style of `route_finding_benchmark.pptx`; standard library only (ADR-025). |
 | `ros1/turtlebot_control/test/test_ab_batch.py` | Unit tests for `ab_batch.py` process group isolation, XML-RPC readiness gating, and cleanup routines. |
 | `ros1/turtlebot_control/test/test_launch_files.py` | Unit tests verifying node topology, argument passing, and parameter parity across launch files. |
 
@@ -69,6 +74,19 @@ For complete step-by-step installation commands, refer to `README.md`, `docs/set
 5. The robot will plan using D* Lite and drive autonomously toward shelf locations.
 6. Stop after the first `"Arrived at the goal"` message appears in the terminal or Unity console.
 7. Click `Robotics > Warehouse > 3. Clean Stop All ROS (WSL)` to terminate the stack.
+
+### Comparability note (ADR-027, 2026-11-11; ADR-028)
+Since ADR-028, D\* Lite uses the optimized ComputeShortestPath of the paper (the same expansions, about 2x faster search). D\* Lite planning times measured before it, including the dry run `~/ab_campaign/20261110_143830`, are not comparable with new runs.
+
+Since ADR-027 both planner nodes are the same node (`planner_node.py`) with the same pipeline (`planner_core.py`); only the search differs, and both return the same path on the same grid. Plan times, replans per run, clearance and routes measured before (including the parity batch of §7.4 and the 7.7x replan ratio) came from two different pipelines and an uncorrected lidar offset, and are **not comparable** with new runs. In the shared pipeline, offline on the warehouse map, the median replan is about 13 ms for A* and 12 ms for D* Lite (search alone about 4 ms against 1 ms).
+
+### Quick Start C: The Whole Milestone 3 Campaign (`run_all.bat`, ADR-025)
+1. Open Unity, scene `Warehouse.unity`, press **Play**. Do not start ROS from Unity: `run_all` starts and stops it.
+2. Double-click `run_all.bat` in the repository root (inside WSL: `python3 ros1/turtlebot_control/scripts/run_all.py`).
+3. That is all. It archives CSVs with an old header, keeps Windows awake (no setting changed), waits for Unity, checks the environment live (seeded resets with the fingerprint, a `box=on` reset, the layout check on the live `/map`), runs all ten dynamic scenarios with A\* and D\* Lite (N = 20 counted runs, seeds, encounter top-up, env_dirty flags), analyses the data, writes the recommendation and the teacher deck. About 7 h (`--core`: about 4 h, `--dry`: about 1 h).
+4. If it needs you, it prints one line starting with `>>> ACTION:` (press Play; stop a ROS stack that is already running; let Unity finish compiling). Interrupted or stopped? Run it again: it resumes. `--new` starts a fresh campaign.
+5. Results: `~/ab_campaign/<time>/analysis/report.md` (ends with the recommendation), `summary.csv`, `paired_tests.csv`, `figures/`, and `deck/M3_benchmark.pptx`. Redo only the analysis and the deck: `run_all.bat --analyze-only ~/ab_campaign/<time>`.
+6. Never use `start_ros.bat`, `stop_ros.bat`, Unity menu 1 or Unity menu 3 while it runs: all four kill every python3 in WSL.
 
 ### Quick Start B: One-Click Autonomous Benchmark
 1. Open Unity scene `Warehouse.unity` and press **Play**.
@@ -202,8 +220,8 @@ Every batch execution creates an isolated, timestamped folder under `~/ab_runs/<
 
 ```
 ~/ab_runs/20261025_103721/
-├── astar_runs.csv        # 45-column telemetry for A* runs
-├── dstar_runs.csv        # 45-column telemetry for D* Lite runs
+├── astar_runs.csv        # 52-column telemetry for A* runs
+├── dstar_runs.csv        # 52-column telemetry for D* Lite runs
 ├── batch.log             # Interleaved supervisor, runner, and node output log
 ├── bringup_astar.log     # Stdout/stderr from A* bringup stack
 ├── bringup_dstar.log     # Stdout/stderr from D* Lite bringup stack
@@ -227,8 +245,8 @@ Every batch execution creates an isolated, timestamped folder under `~/ab_runs/<
   wsl -d Ubuntu-20.04 bash -c "explorer.exe \$(wslpath -w \$(cat ~/ab_runs/latest_report.txt))"
   ```
 
-### CSV Telemetry Columns (45 Columns)
-Defined in `CSV_COLUMNS` in `ab_run.py`. The README used to say 41; the file had 42 before the three columns at the end were added for the seeded protocol (ADR-019). `ab_run.py` refuses to append to a CSV with another header, so move old CSVs aside; `ab_report.py` reads older CSVs by column name and leaves missing columns empty.
+### CSV Telemetry Columns (50 Columns)
+Defined in `CSV_COLUMNS` in `ab_run.py`. The README used to say 41; the file had 42 before the three columns for the seeded protocol (ADR-019), four columns for the fingerprint and the encounter flag (ADR-021, ADR-022) and the `box` column (ADR-023) were added at the end. `ab_run.py` refuses to append to a CSV with another header, so move old CSVs aside; `ab_report.py` reads older CSVs by column name and leaves missing columns empty.
 
 | Column | Type | Description |
 |---|---|---|
@@ -247,15 +265,15 @@ Defined in `CSV_COLUMNS` in `ab_run.py`. The README used to say 41; the file had
 | `path_ratio` | float | Path efficiency ratio: `driven_m / displacement_m` ($\ge 1.0$). |
 | `stops` | int | Count of complete robot stops ($v_{lin} = 0$). |
 | `collisions` | int | Total collision contact events reported on `/sim/collision`. |
-| `min_clearance_m` | float | Minimum clearance distance to obstacles recorded by LiDAR. |
+| `min_clearance_m` | float | Smallest gap between the footprint circle (0.257 m) and any lidar return during the leg, measured from the footprint centre (the lidar is 0.064 m behind it; ADR-027). |
 | `plans` | int | Total plan calculations executed during the leg (initial + replans). |
 | `early_replans` | int | Replan operations triggered dynamically by obstacle scan check. |
-| `first_plan_ms` | float | Initial planning computation time in milliseconds. |
+| `first_plan_ms` | float | Plan time of the first plan (PlannerCore: obstacle sync, snapping, search, smoothing; the same definition for both planners since ADR-027). |
 | `first_plan_rebuilt` | bool | True if first plan required graph rebuilding (`rebuilt=True`). |
 | `replan_ms_median` | float | Median computation latency of replan operations in the run. |
 | `replan_ms_p95` | float | 95th percentile computation latency of replans in the run. |
 | `replan_ms_max` | float | Maximum computation latency of replans in the run. |
-| `expanded_total` | int | Total graph vertices expanded during search. |
+| `expanded_total` | int | Cells expanded by the searches of the leg (both planners since ADR-027). |
 | `rebuilds` | int | Count of full graph rebuild events during the run. |
 | `level_max` | int | Maximum search tree depth or inflation level reached. |
 | `started_at`, `ended_at` | str | ISO-8601 UTC timestamps for run start and end. |
@@ -275,6 +293,14 @@ Defined in `CSV_COLUMNS` in `ab_run.py`. The README used to say 41; the file had
 | `seed` | int | Seed of the seeded reset (`<scenario>?seed=<seed-base + run_index>`); empty when the run used the old protocol (bare scenario ID). |
 | `npc_min_gap_m` | float | Smallest gap between the robot footprint (0.257 m) and a worker (its `radius_m`) during the leg, from the ground-truth `/sim/npc_poses` (20 Hz, so about ±0.05 m at 1 m/s) and `/robot/pose`. Negative = overlap. Empty without seed or when no worker was seen. |
 | `collisions_npc` | int | Contacts on `/sim/collision` whose `other_tag` is `NPC` (a subset of `collisions`). |
+| `env_kept_median` | float | Environment fingerprint (ADR-021): median over about 10 scans at the start pose of the lidar hits that survive the planners' static filter, i.e. hits not on `/map`. Empty when no scan or no map arrived. |
+| `env_dirty` | int | 1 when `env_kept_median` is above 0 (the run is flagged and kept), 0 when it is 0, empty when not measured. With `--strict-fingerprint` a dirty run is `invalid` (`environment dirty`). |
+| `npc_min_dist_m` | float | Closest centre-to-centre distance between the robot and any worker during the leg (ground truth, metrics only). Empty without workers. |
+| `encounter` | int | 1 when `npc_min_dist_m` was at most 1.0 m. The matrix counts a run towards N only with an encounter in scenarios that declare `block` or `skim` (ADR-022). 0 for a run without workers. |
+| `box` | str | `on` or `off` for a seeded run (`ID?seed=N&box=on`, ADR-023), empty for a plain one. |
+| `mix` | str | ADR-065: `realistic`, `stress` or `blind` for a run with `--mix` (`ID?seed=N&mix=<mix>`: workers who see the robot), empty otherwise (every worker walks its script). |
+| `worker_classes` | str | ADR-065: each worker's class in index order, `;`-separated (`reactive`, `distracted`, `non-reactive`), the same seeded draw as Unity and the offline harness. Empty without a mix. |
+| `collisions_npc_reactive`, `collisions_npc_distracted`, `collisions_npc_non_reactive` | int | ADR-065: `collisions_npc` split by the touched worker's class, from the `worker_class` Unity adds to a worker contact. All three empty when a worker contact carries no class (a Unity build before ADR-065). Without a mix every worker is `non-reactive`. |
 
 ### Seeded protocol (ADR-019)
 `ab_run.py --seed-base 1000` resets with `S-06?seed=1001`, `S-06?seed=1002`, ... so run k of A\* and run k of D\* meet the same worker timing. `--first-index K` continues the numbering (used to re-run invalid runs with their own seeds). Without `--seed-base` the reset message is the bare scenario ID, as before, and the draggable red box stays in the scene. A seeded run that never saw a worker on `/sim/npc_poses` is `invalid` (`no worker seen`): an old Unity build without ADR-019 takes `S-06?seed=7` as an unknown scenario, acks ok and runs an empty scene. Only `ab_run.py` may subscribe to `/sim/npc_poses` (ground truth for metrics, never for navigation; a test enforces it). The unattended runner for whole matrices is `ab_matrix.py` ([ADR-020](docs/ADR-020-matrix-runner.md)).
@@ -282,7 +308,18 @@ Defined in `CSV_COLUMNS` in `ab_run.py`. The README used to say 41; the file had
 ### Unattended matrix (`ab_matrix.py`, ADR-020)
 Unity in Play (wait 90 s), then `start_matrix.bat` (or, in WSL, `python3 ros1/turtlebot_control/scripts/ab_matrix.py`). Default: `S-00c S-04 S-06 S-07 S-08` x `astar dstar` x N = 20, about 3.4 h. `--preflight-only` prints the checklist, `--dry` runs 3 runs per cell through the whole chain, `--scenarios`, `--planners`, `--repeats`, `--seed-base`, `--max-attempts` change the matrix, `--resume ~/ab_matrix/<folder>` continues one, Ctrl-C stops it cleanly and still writes the report. Results are in `~/ab_matrix/<timestamp>/` (`matrix_report.md`, `invalid_runs.csv`, `data/`, `report/`, `cells/`). Never use `start_ros.bat`, `stop_ros.bat` or Unity menu 3 while it runs.
 
+### Campaign folder (`run_all`, ADR-025)
+`~/ab_campaign/<time>/`: `campaign.log` (everything printed), `campaign_state.json` (stages done, settings), `live_check/` (bringup log, `fingerprint_probe_*.json`, `box_on/`, `layout_report.json`), `matrix/` (the `ab_matrix` folder: `cells/`, `data/`, `data_all/`, `matrix_report.md`, `invalid_runs.csv`), `matrix_box_arms/` (with `--box-arms`), `analysis/` (`report.md`, `summary.csv`, `paired_tests.csv`, `analysis.json`, `recommendation.json`, `figures/`), `deck/M3_benchmark.pptx`. `~/ab_campaign/latest_campaign.txt` names the newest folder.
+
+### Environment fingerprint, layout check and box arms (ADR-021, ADR-022, ADR-023)
+- **First live fingerprint** (what are the ~14 hits at the spawn pose?): Unity in Play, wait 90 s, the stack up (Unity menu 1), then `start_fingerprint.bat` (WSL: `python3 ros1/turtlebot_control/scripts/fingerprint_probe.py`). It resets `S-00c?seed=0` three times, prints count, clusters (range and bearing from the robot, distance to the nearest static cell of `/map`) and the verdict, and writes `~/ab_fingerprint/fingerprint_probe_<time>.json` with the raw scans, poses and `/map`. A non-empty fingerprint is only a warning (the run is flagged `env_dirty` and kept); `--strict-fingerprint` / `ab_matrix --strict` make it an invalid run.
+- **Layout check:** `start_layout_check.bat` (stack up) plans the route on the live `/map`, checks every worker path against racks, the encounter type (`block`, `skim`, `none`) against the yaml, and the share of seeds in which a worker comes within 1 m of an undisturbed robot (a model at 0.24 m/s), and writes `~/ab_matrix/layout_report.json`. Offline, without Unity: `python3 ros1/turtlebot_control/scripts/layout_check.py --map-json ros1/warehouse_eval/config/warehouse_map_offline.json` (the report says it was an offline map and the matrix preflight still WARNs). The map file is rebuilt from `Warehouse.unity` by `ros1/warehouse_eval/scripts/scene_map.py`.
+- **Workers who see the robot (ADR-065):** `ab_matrix.py --mix realistic` (or `stress`, `blind`; also `ab_batch.py` / `ab_run.py --mix` with `--seed-base`) resets every run with `ID?seed=N&mix=<mix>`: Unity draws each worker's class from the seed, and the reactive and distracted ones slow down, step aside and walk round the robot, not seeing it through racks. One matrix runs one mix; `--mix` does not go with `--box-arms`. The CSV gets `mix`, `worker_classes` and the worker contacts by class. The new columns change the CSV header: a matrix folder from before cannot be resumed, and `run_all` archives old CSVs as usual. Needs the C# of ADR-065 compiled.
+- **S-04 box arms:** `start_matrix.bat --box-arms` runs A (`S-04?seed=N`), B (`S-04?seed=N&box=on`) and C (plain `S-04`) with A\* only and N = 10 each (about 35 minutes) and puts a permutation-test table A vs B, C vs B into `matrix_report.md`. Needs the C# of ADR-023 compiled (step U1).
+- **Encounter runs:** in every scenario that declares an encounter (S-04, its arms A and B, and S-06 to S-12) the matrix tops up until N runs have an `encounter`; `data/` holds those, `data_all/` every run. The analysis also reports every valid run of the core scenarios as a sensitivity check (ADR-029).
+
 ### Environment Metadata (`meta_*.json`)
+- `environment_fingerprints`, `env_dirty_runs`: the per-run fingerprints (count, cluster centroids, hash of `/map`) and the number of dirty runs (ADR-021).
 - `git_commit`: Active git commit SHA at batch launch.
 - `git_status`: Short porcelain status or timeout fallback.
 - `git_diff_stat`: Diff stat summary of uncommitted modifications.

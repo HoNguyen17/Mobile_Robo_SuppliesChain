@@ -43,17 +43,17 @@
           "radius_m": 0.15,
           "mode": "once",
           "start_trigger": "robot_departs",
-          "start_delay_s": 0.0,
+          "start_delay_s": 7.75,
           "start_jitter_s": 3.0,
           "waypoints": [
             {
-              "x": -2.436,
-              "y": -2.668,
+              "x": -1.6344,
+              "y": -2.2579,
               "dwell_s": 0.0
             },
             {
-              "x": 4.572,
-              "y": -0.204,
+              "x": 3.5659,
+              "y": -0.9918,
               "dwell_s": 0.0
             }
           ]
@@ -70,22 +70,22 @@
           "radius_m": 0.15,
           "mode": "once",
           "start_trigger": "robot_departs",
-          "start_delay_s": 0.0,
+          "start_delay_s": 9.72,
           "start_jitter_s": 3.0,
           "waypoints": [
             {
-              "x": 1.1275,
-              "y": -3.0051,
+              "x": 0.5572,
+              "y": -4.5773,
               "dwell_s": 0.0
             },
             {
-              "x": 0.63,
-              "y": -1.59,
-              "dwell_s": 6.0
+              "x": -0.0849,
+              "y": -1.8519,
+              "dwell_s": 8.0
             },
             {
-              "x": 0.1325,
-              "y": -0.1749,
+              "x": -0.727,
+              "y": 0.8735,
               "dwell_s": 0.0
             }
           ]
@@ -102,17 +102,17 @@
           "radius_m": 0.15,
           "mode": "once",
           "start_trigger": "robot_departs",
-          "start_delay_s": 0.0,
+          "start_delay_s": 2.72,
           "start_jitter_s": 3.0,
           "waypoints": [
             {
-              "x": 1.1275,
-              "y": -3.0051,
+              "x": 0.5572,
+              "y": -4.5773,
               "dwell_s": 0.0
             },
             {
-              "x": 0.63,
-              "y": -1.59,
+              "x": -0.0849,
+              "y": -1.8519,
               "dwell_s": 0.0
             }
           ]
@@ -129,17 +129,17 @@
           "radius_m": 0.15,
           "mode": "once",
           "start_trigger": "robot_departs",
-          "start_delay_s": 0.0,
-          "start_jitter_s": 3.0,
+          "start_delay_s": 1.77,
+          "start_jitter_s": 2.0,
           "waypoints": [
             {
-              "x": 2.4415,
-              "y": -2.5431,
+              "x": 3.294,
+              "y": -5.679,
               "dwell_s": 0.0
             },
             {
-              "x": 1.4465,
-              "y": 0.2871,
+              "x": 1.4365,
+              "y": 2.2051,
               "dwell_s": 0.0
             }
           ]
@@ -150,17 +150,17 @@
           "radius_m": 0.15,
           "mode": "once",
           "start_trigger": "robot_departs",
-          "start_delay_s": 0.0,
-          "start_jitter_s": 3.0,
+          "start_delay_s": 11.08,
+          "start_jitter_s": 2.0,
           "waypoints": [
             {
-              "x": -0.7435,
-              "y": -0.4829,
+              "x": -0.943,
+              "y": 2.5692,
               "dwell_s": 0.0
             },
             {
-              "x": 0.2515,
-              "y": -3.3131,
+              "x": 1.1209,
+              "y": -6.191,
               "dwell_s": 0.0
             }
           ]
@@ -177,17 +177,17 @@
           "radius_m": 0.15,
           "mode": "once",
           "start_trigger": "robot_departs",
-          "start_delay_s": 4.0,
-          "start_jitter_s": 4.0,
+          "start_delay_s": 8.58,
+          "start_jitter_s": 3.0,
           "waypoints": [
             {
-              "x": 1.227,
-              "y": -3.2881,
+              "x": -0.943,
+              "y": 2.5692,
               "dwell_s": 0.0
             },
             {
-              "x": 0.431,
-              "y": -1.024,
+              "x": 0.1348,
+              "y": -2.0056,
               "dwell_s": 0.0
             }
           ]
@@ -204,17 +204,27 @@
           "radius_m": 0.15,
           "mode": "once",
           "start_trigger": "robot_departs",
-          "start_delay_s": 0.0,
+          "start_delay_s": 0.08,
           "start_jitter_s": 2.0,
           "waypoints": [
             {
-              "x": 2.382,
-              "y": -0.974,
+              "x": -0.5531,
+              "y": 0.9145,
               "dwell_s": 0.0
             },
             {
-              "x": -3.312,
-              "y": -2.976,
+              "x": 0.089,
+              "y": -1.8109,
+              "dwell_s": 0.0
+            },
+            {
+              "x": -1.52,
+              "y": -2.19,
+              "dwell_s": 0.0
+            },
+            {
+              "x": -2.7861,
+              "y": -2.942,
               "dwell_s": 0.0
             }
           ]
@@ -231,20 +241,286 @@
           "radius_m": 0.15,
           "mode": "once",
           "start_trigger": "robot_departs",
-          "start_delay_s": 4.0,
-          "start_jitter_s": 6.0,
+          "start_delay_s": 16.32,
+          "start_jitter_s": 2.0,
           "waypoints": [
             {
-              "x": 1.6251,
-              "y": -4.4202,
+              "x": 0.9471,
+              "y": -6.232,
               "dwell_s": 0.0
             },
             {
-              "x": -0.3651,
-              "y": 1.2402,
+              "x": -1.0022,
+              "y": 2.0415,
               "dwell_s": 0.0
             }
           ]
+        }
+      ]
+    },
+    {
+      "id": "S-12",
+      "name": "Busy aisle: crossing, oncoming and a picker",
+      "workers": [
+        {
+          "name": "crosser",
+          "speed_mps": 0.5,
+          "radius_m": 0.15,
+          "mode": "once",
+          "start_trigger": "robot_departs",
+          "start_delay_s": 3.57,
+          "start_jitter_s": 2.0,
+          "waypoints": [
+            {
+              "x": 1.4365,
+              "y": 2.2051,
+              "dwell_s": 0.0
+            },
+            {
+              "x": 3.294,
+              "y": -5.679,
+              "dwell_s": 0.0
+            }
+          ]
+        },
+        {
+          "name": "oncoming",
+          "speed_mps": 0.5,
+          "radius_m": 0.15,
+          "mode": "once",
+          "start_trigger": "robot_departs",
+          "start_delay_s": 6.78,
+          "start_jitter_s": 3.0,
+          "waypoints": [
+            {
+              "x": -0.6427,
+              "y": -2.5997,
+              "dwell_s": 0.0
+            },
+            {
+              "x": 3.7035,
+              "y": -1.5758,
+              "dwell_s": 0.0
+            }
+          ]
+        },
+        {
+          "name": "picker",
+          "speed_mps": 0.5,
+          "radius_m": 0.15,
+          "mode": "once",
+          "start_trigger": "robot_departs",
+          "start_delay_s": 8.22,
+          "start_jitter_s": 3.0,
+          "waypoints": [
+            {
+              "x": -0.727,
+              "y": 0.8735,
+              "dwell_s": 0.0
+            },
+            {
+              "x": -0.2569,
+              "y": -1.1219,
+              "dwell_s": 25.0
+            },
+            {
+              "x": -0.727,
+              "y": 0.8735,
+              "dwell_s": 0.0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S-13",
+      "name": "Blind corner: a worker steps out from behind a rack",
+      "workers": [
+        {
+          "name": "stepper",
+          "speed_mps": 0.6,
+          "radius_m": 0.15,
+          "mode": "once",
+          "start_trigger": "robot_departs",
+          "start_delay_s": 0.5,
+          "start_jitter_s": 3.0,
+          "waypoints": [
+            {
+              "x": 3.1,
+              "y": 0.2,
+              "dwell_s": 4.0
+            },
+            {
+              "x": 3.1,
+              "y": -2.5,
+              "dwell_s": 0.0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S-14",
+      "name": "Standing picker at a rack face, partly in the way, then walks on",
+      "workers": [
+        {
+          "name": "picker",
+          "speed_mps": 0.5,
+          "radius_m": 0.15,
+          "mode": "once",
+          "start_trigger": "robot_departs",
+          "start_delay_s": 17.6,
+          "start_jitter_s": 3.0,
+          "waypoints": [
+            {
+              "x": -1.88,
+              "y": -4.5,
+              "dwell_s": 0.0
+            },
+            {
+              "x": -1.88,
+              "y": -2.8,
+              "dwell_s": 20.0
+            },
+            {
+              "x": -1.95,
+              "y": -2.2,
+              "dwell_s": 0.0
+            },
+            {
+              "x": -1.2,
+              "y": -1.0,
+              "dwell_s": 0.0
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "S-13m",
+      "name": "Held-out blind corner, mirrored: steps north from behind the rack south of the route",
+      "workers": [
+        {
+          "name": "stepper",
+          "speed_mps": 0.6,
+          "radius_m": 0.15,
+          "mode": "once",
+          "start_trigger": "robot_passes",
+          "start_delay_s": 0.0,
+          "start_jitter_s": 0.0,
+          "waypoints": [
+            {
+              "x": -1.85,
+              "y": -3.1,
+              "dwell_s": 0.0
+            },
+            {
+              "x": -1.85,
+              "y": -1.3,
+              "dwell_s": 0.0
+            }
+          ],
+          "trigger_x": -1.6044,
+          "trigger_y": -2.2401,
+          "trigger_dx": -0.859783,
+          "trigger_dy": -0.510659,
+          "trigger_jitter_m": 0.3
+        }
+      ]
+    },
+    {
+      "id": "S-13c",
+      "name": "Held-out blind corner, mid-route: steps south from behind the rack north of the route",
+      "workers": [
+        {
+          "name": "stepper",
+          "speed_mps": 0.6,
+          "radius_m": 0.15,
+          "mode": "once",
+          "start_trigger": "robot_passes",
+          "start_delay_s": 0.0,
+          "start_jitter_s": 0.0,
+          "waypoints": [
+            {
+              "x": 0.7,
+              "y": 0.0,
+              "dwell_s": 0.0
+            },
+            {
+              "x": 0.7,
+              "y": -2.3,
+              "dwell_s": 0.0
+            }
+          ],
+          "trigger_x": 1.3494,
+          "trigger_y": -1.514,
+          "trigger_dx": -0.97335,
+          "trigger_dy": -0.229323,
+          "trigger_jitter_m": 0.3
+        }
+      ]
+    },
+    {
+      "id": "S-13f",
+      "name": "Held-out blind corner, fast walker: S-13's corner at 1.2 m/s",
+      "workers": [
+        {
+          "name": "stepper",
+          "speed_mps": 1.2,
+          "radius_m": 0.15,
+          "mode": "once",
+          "start_trigger": "robot_passes",
+          "start_delay_s": 0.0,
+          "start_jitter_s": 0.0,
+          "waypoints": [
+            {
+              "x": 3.1,
+              "y": 0.2,
+              "dwell_s": 0.0
+            },
+            {
+              "x": 3.1,
+              "y": -2.5,
+              "dwell_s": 0.0
+            }
+          ],
+          "trigger_x": 3.3529,
+          "trigger_y": -1.0419,
+          "trigger_dx": -0.97335,
+          "trigger_dy": -0.229323,
+          "trigger_jitter_m": 0.3
+        }
+      ]
+    },
+    {
+      "id": "S-13o",
+      "name": "Held-out blind corner, oblique: S-13's corner, stepping out diagonally",
+      "workers": [
+        {
+          "name": "stepper",
+          "speed_mps": 0.6,
+          "radius_m": 0.15,
+          "mode": "once",
+          "start_trigger": "robot_passes",
+          "start_delay_s": 0.0,
+          "start_jitter_s": 0.0,
+          "waypoints": [
+            {
+              "x": 3.1,
+              "y": 0.2,
+              "dwell_s": 0.0
+            },
+            {
+              "x": 2.0,
+              "y": -2.3,
+              "dwell_s": 0.0
+            }
+          ],
+          "trigger_x": 3.0791,
+          "trigger_y": -1.1064,
+          "trigger_dx": -0.97335,
+          "trigger_dy": -0.229323,
+          "trigger_jitter_m": 0.3
         }
       ]
     }

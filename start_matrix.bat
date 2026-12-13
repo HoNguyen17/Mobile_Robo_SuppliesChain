@@ -9,10 +9,11 @@ echo  3. Do not touch Unity until it finishes. Do not use
 echo     start_ros.bat, stop_ros.bat or Unity menu 3: they kill
 echo     every python3 process, including this matrix.
 echo.
-echo  Default: S-00c S-04 S-06 S-07 S-08 x astar dstar x N=20.
+echo  Default: S-00c S-04 S-06 S-07 S-08 S-12 x astar dstar x N=20.
 echo  Examples:  start_matrix.bat --dry
 echo             start_matrix.bat --preflight-only
 echo             start_matrix.bat --scenarios S-04,S-06 --repeats 10
+echo             start_matrix.bat --box-arms        (S-04 arms A, B, C with A* only, N=10: box effect)
 echo             start_matrix.bat --resume ~/ab_matrix/^<folder^>
 echo  Stop with Ctrl-C (it ends the current attempt and writes the report).
 echo ========================================================

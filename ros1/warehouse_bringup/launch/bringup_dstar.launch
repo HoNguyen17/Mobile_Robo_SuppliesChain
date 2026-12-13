@@ -27,5 +27,16 @@
   </include>
 
   <!-- Include D* Lite navigation -->
-  <include file="$(find turtlebot_control)/launch/navigation_dstar.launch"/>
+  <arg name="interaction" default="rules" doc="How people are passed: rules (ADR-042) or manoeuvre (ADR-044)"/>
+  <arg name="start_brake" default="true" doc="ADR-069 (adopted): the start brake with its release rule; false: the robot before ADR-069"/>
+  <arg name="people_net" default="" doc="With interaction:=manoeuvre, a trained people network (ADR-046)"/>
+  <arg name="manoeuvre_weights" default="" doc="With interaction:=manoeuvre, a weight table (ADR-061); empty: the hand table"/>
+  <arg name="manoeuvre_commit" default="" doc="With interaction:=manoeuvre, the commitment parts (ADR-064); empty: none"/>
+  <include file="$(find turtlebot_control)/launch/navigation_dstar.launch">
+    <arg name="interaction" value="$(arg interaction)"/>
+    <arg name="start_brake" value="$(arg start_brake)"/>
+    <arg name="people_net" value="$(arg people_net)"/>
+    <arg name="manoeuvre_weights" value="$(arg manoeuvre_weights)"/>
+    <arg name="manoeuvre_commit" value="$(arg manoeuvre_commit)"/>
+  </include>
 </launch>

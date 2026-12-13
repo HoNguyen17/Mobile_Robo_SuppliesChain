@@ -118,6 +118,15 @@ public class CollisionBookTests
     }
 
     [Test]
+    public void ToJson_names_the_worker_class_of_a_worker_contact_and_only_then()
+    {
+        Assert.AreEqual("{\"other_tag\":\"NPC\",\"sim_time_s\":4,\"x\":1,\"y\":2,\"worker_class\":\"distracted\"}",
+                        CollisionBook.ToJson("NPC", 4.0, 1.0, 2.0, "distracted"));
+        Assert.AreEqual("{\"other_tag\":\"Wall\",\"sim_time_s\":4,\"x\":1,\"y\":2}",
+                        CollisionBook.ToJson("Wall", 4.0, 1.0, 2.0, null));
+    }
+
+    [Test]
     public void ToJson_never_writes_nan_or_infinity()
     {
         string json = CollisionBook.ToJson("Wall", double.NaN, double.PositiveInfinity, double.NegativeInfinity);

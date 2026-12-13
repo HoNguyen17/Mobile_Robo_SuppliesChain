@@ -1,7 +1,7 @@
-"""Source checks for the planner nodes, which cannot be imported without rospy (ADR-016, ADR-017).
+"""Source checks for the planner nodes, which cannot be imported without rospy (ADR-016, ADR-017, ADR-027).
 
-The nodes must hand every plan to the PlanScheduler, listen to /nav/cancel, and take the live
-costmap radius from nav_common.costmap_radius.
+Both nodes are planner_node.GridPlannerNode with a different KIND, so the checks run on that one class. It must hand
+every plan to the PlanScheduler, listen to /nav/cancel, and take the live costmap radius from nav_common.costmap_radius.
 """
 import ast
 import os
@@ -10,7 +10,7 @@ import unittest
 SCRIPTS = os.path.normpath(
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts")
 )
-PLANNERS = {"astar_planner.py": "AStarPlanner", "dstar_planner.py": "DStarPlanner"}
+PLANNERS = {"planner_node.py": "GridPlannerNode"}   # astar_planner.py and dstar_planner.py only set KIND
 
 
 def load(name):
@@ -111,7 +111,7 @@ class PlannerSchedulingSourceTest(unittest.TestCase):
         """ADR-017: the live costmap radius comes from nav_common.costmap_radius and the current plan."""
         for name, cls, src, tree in self.each():
             live = ast.get_source_segment(src, method(tree, cls, "publish_live_costmap"))
-            self.assertIn("costmap_radius(self.current_path_radius, nominal)", live, name)
+            self.assertIn("costmap_radius(self.current_path_radius, self._nominal_radius())", live, name)
 
 
 if __name__ == "__main__":

@@ -24,14 +24,23 @@ catkin_install_python(PROGRAMS
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
-# Modules that the planners and path_follower.py import (astar_planner.py also imports
-# dstar_lite.py). They must sit next to the scripts.
+# Modules that the planners and path_follower.py import. Both planner nodes are planner_node.py with
+# planner_core.py around a different search (ADR-027). They must sit next to the scripts.
 install(FILES
   scripts/dstar_lite.py
   scripts/grid_planner.py
   scripts/nav_common.py
   scripts/path_tracker.py
   scripts/plan_scheduler.py
+  scripts/planner_core.py
+  scripts/planner_node.py
+  scripts/world_model.py
+  scripts/replan_policy.py
+  scripts/motion_control.py
+  scripts/lane_shift.py
+  scripts/manoeuvre_planner.py
+  scripts/people_predictor.py
+  scripts/recovery.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 

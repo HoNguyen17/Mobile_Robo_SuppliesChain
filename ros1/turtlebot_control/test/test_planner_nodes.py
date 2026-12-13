@@ -4,6 +4,7 @@ Both nodes are loaded from scripts/ with a fake rospy (see fake_rospy_context in
 test_dstar_lite.py). Planning runs on the PlanScheduler thread, so every test waits for
 `node.scheduler.wait_idle()` before it looks at what was published.
 """
+import re
 import threading
 import unittest
 
@@ -54,6 +55,16 @@ def goal_at(sim_time, x, y=3.0):
     return msg
 
 
+def see_hit_ahead(node, fake, scans=3):
+    """The hit straight ahead for `scans` scans 0.2 s apart: an object is remembered once the tracker has confirmed
+    it (3 scans, ADR-042)."""
+    for k in range(scans):
+        if k:
+            fake.sim_time += 0.2
+        node.on_pose(pose_at(fake.sim_time))
+        node.on_scan(scan_with_hit_ahead(fake.sim_time))
+
+
 def scan_with_hit_ahead(sim_time, distance=1.5):
     """A scan that is empty except for one hit straight ahead of a robot with yaw 0."""
     msg = LaserScanStub()
@@ -78,10 +89,7 @@ def hold_first_plan(node, mod, kind):
 
         return slow
 
-    if kind == "astar":
-        mod.plan_inflated = wrap(mod.plan_inflated)
-    else:
-        node.planner.plan = wrap(node.planner.plan)
+    node.planner.plan = wrap(node.planner.plan)   # the shared PlannerCore of both nodes (ADR-027)
     return started, release
 
 
@@ -97,10 +105,7 @@ def fail_first_plan(node, mod, kind):
 
         return failing
 
-    if kind == "astar":
-        mod.plan_inflated = wrap(mod.plan_inflated)
-    else:
-        node.planner.plan = wrap(node.planner.plan)
+    node.planner.plan = wrap(node.planner.plan)
 
 
 class PlannerNodeTest(unittest.TestCase):
@@ -201,8 +206,7 @@ class PlannerNodeTest(unittest.TestCase):
                             node.on_cancel(object())
 
                         fake.sim_time += 2.0  # past the 1 s throttle of the early replan
-                        node.on_pose(pose_at(fake.sim_time))
-                        node.on_scan(scan_with_hit_ahead(fake.sim_time))
+                        see_hit_ahead(node, fake)
                         self.assertTrue(node.scheduler.wait_idle(WAIT))
                         self.assertEqual(len(self.paths(fake)), 1 if cancel else 2)
 
@@ -218,29 +222,10 @@ class PlannerNodeTest(unittest.TestCase):
             self.assertAlmostEqual(paths[-1].poses[-1].pose.position.x, 6.0, places=1)
 
     def live_radius(self, mod, node, kind, fake):
-        """The inflation radius the live costmap was built with by the last on_scan (main thread)."""
-        if kind == "astar":
-            radii = []
-            original = mod.inflate
-
-            def record(grid, radius):
-                if threading.current_thread() is threading.main_thread():  # not the planning thread
-                    radii.append(radius)
-                return original(grid, radius)
-
-            mod.inflate = record
-            try:
-                fake.sim_time += 2.0
-                node.on_pose(pose_at(fake.sim_time))
-                node.on_scan(scan_with_hit_ahead(fake.sim_time))
-            finally:
-                mod.inflate = original
-            self.assertEqual(len(radii), 1)
-            return radii[0]
+        """The inflation radius the live costmap was built with by the last on_scan (the same code in both nodes)."""
         node._live_radius = None
         fake.sim_time += 2.0
-        node.on_pose(pose_at(fake.sim_time))
-        node.on_scan(scan_with_hit_ahead(fake.sim_time))
+        see_hit_ahead(node, fake)
         return node._live_radius
 
     def test_the_live_costmap_uses_the_radius_of_the_plan_being_followed(self):
@@ -261,10 +246,11 @@ class PlannerNodeTest(unittest.TestCase):
 
                 node.on_goal(goal_at(fake.sim_time, 9.0))
                 self.assertTrue(node.scheduler.wait_idle(WAIT))
-                self.assertEqual(node.current_path_radius, 0.40)  # the planner prefers the wide margin
+                self.assertEqual(node.current_path_radius, 0.35)  # the nominal radius first (ADR-031: no 0.40 rung)
+                node.current_path_radius = 0.30   # as if a worker had narrowed the aisle: the next rung was planned
                 node.last_costmap_pub_time = 0.0
                 node.last_auto_replan_time = 1e12  # keep the scan below from starting a replan
-                self.assertEqual(self.live_radius(mod, node, kind, fake), 0.40)
+                self.assertEqual(self.live_radius(mod, node, kind, fake), 0.30)
 
                 node.on_cancel(object())
                 node.last_costmap_pub_time = 0.0
@@ -281,6 +267,44 @@ class PlannerNodeTest(unittest.TestCase):
             node.on_goal(goal_at(fake.sim_time, 4.0))
             self.assertTrue(node.scheduler.wait_idle(WAIT))
             self.assertEqual(len(self.paths(fake)), 1)
+
+
+class FairnessTest(unittest.TestCase):
+    """ADR-027: the two nodes are the same node with a different search."""
+
+    def test_both_nodes_publish_the_same_path_and_the_same_log_format(self):
+        import contextlib
+        results = {}
+        for script, cls, kind in PLANNERS:
+            with contextlib.ExitStack() as stack:
+                ctx = fake_rospy_context({}, "pn_fair_" + kind, script)
+                mod, fake = ctx.__enter__()
+                stack.callback(ctx.__exit__, None, None, None)
+                node = getattr(mod, cls)()
+                node.on_map(free_map())
+                node.on_pose(pose_at(fake.sim_time))
+                node.on_goal(goal_at(fake.sim_time, 8.0, 1.0))
+                self.assertTrue(node.scheduler.wait_idle(WAIT))
+                path = [(p.pose.position.x, p.pose.position.y) for p in fake.publishers["/planned_path"][0].poses]
+                planned = [log[1] % log[2] for log in fake.logs if log[1].startswith("Planned:")]
+                self.assertEqual(len(planned), 1)
+                self.assertIn("planner=%s" % kind, planned[0])
+                results[kind] = (path, re.sub(r"[-\d.]+|planner=\w+|True|False", "#", planned[0]))
+        self.assertEqual(results["astar"][0], results["dstar"][0])   # the very same corners
+        self.assertEqual(results["astar"][1], results["dstar"][1])   # the very same log fields
+
+    def test_the_planner_scripts_only_choose_the_search(self):
+        import ast
+        import os
+        from support import SCRIPTS
+        for script, cls, kind in PLANNERS:
+            tree = ast.parse(open(os.path.join(SCRIPTS, script), encoding="utf-8").read())
+            klass = [n for n in tree.body if isinstance(n, ast.ClassDef)]
+            self.assertEqual([k.name for k in klass], [cls])
+            body = klass[0].body
+            self.assertEqual(len(body), 1, script)   # KIND = "..." and nothing else
+            self.assertIsInstance(body[0], ast.Assign)
+            self.assertEqual(body[0].value.value, kind)
 
 
 if __name__ == "__main__":

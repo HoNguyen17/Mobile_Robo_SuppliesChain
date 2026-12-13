@@ -100,4 +100,50 @@ public static class MapGridMath
         for (int j = 0; j < spec.Height; j++) FillRow(spec, data, j, isBlocked);
         return data;
     }
+
+    /// <summary>
+    /// Is the straight line from (ax, ay) to (bx, by) free of occupied cells? The offline harness's line of sight
+    /// (<c>scenario_harness._free_line(a, b, 0.0)</c>): samples every half cell, cells by truncation, and a point outside
+    /// the grid blocks. Used for a reacting worker's view of the robot (ADR-065), so Unity and the harness agree on what a
+    /// rack hides.
+    /// </summary>
+    public static bool LineClear(MapGridSpec spec, sbyte[] data, double ax, double ay, double bx, double by)
+    {
+        int n = Math.Max(1, (int)(Math.Sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay)) / (spec.Cell / 2.0)));
+        for (int s = 0; s <= n; s++)
+        {
+            double x = ax + (bx - ax) * s / n, y = ay + (by - ay) * s / n;
+            int i = (int)((x - spec.OriginX) / spec.Cell), j = (int)((y - spec.OriginY) / spec.Cell);
+            if (i < 0 || j < 0 || i >= spec.Width || j >= spec.Height || data[j * spec.Width + i] != Free) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Is the ROS point (x, y) free with <paramref name="clearance"/> metres to every occupied cell? The rule of the
+    /// offline harness's <c>site.free(x, y, r)</c> (grid_planner.inflate): the point's own cell is free, and no occupied
+    /// cell lies closer than the clearance, measured from the cell centre to the occupied cell's edge. Outside the grid
+    /// is never free. Used for where a reactive worker may step aside (ADR-065, 0.2 m).
+    /// </summary>
+    public static bool IsClear(MapGridSpec spec, sbyte[] data, double x, double y, double clearance)
+    {
+        int i = (int)Math.Floor((x - spec.OriginX) / spec.Cell);
+        int j = (int)Math.Floor((y - spec.OriginY) / spec.Cell);
+        if (i < 0 || j < 0 || i >= spec.Width || j >= spec.Height) return false;
+        int reach = clearance > 0.0 ? (int)Math.Ceiling(clearance / spec.Cell + 0.5) : 0;
+        for (int dj = -reach; dj <= reach; dj++)
+        {
+            int jj = j + dj;
+            if (jj < 0 || jj >= spec.Height) continue;
+            for (int di = -reach; di <= reach; di++)
+            {
+                int ii = i + di;
+                if (ii < 0 || ii >= spec.Width || data[jj * spec.Width + ii] == Free) continue;
+                if (di == 0 && dj == 0) return false;
+                double ex = Math.Max(Math.Abs(di) - 0.5, 0.0), ey = Math.Max(Math.Abs(dj) - 0.5, 0.0);
+                if (Math.Sqrt(ex * ex + ey * ey) * spec.Cell < clearance) return false;
+            }
+        }
+        return true;
+    }
 }

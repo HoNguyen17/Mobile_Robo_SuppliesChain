@@ -3,6 +3,7 @@
     "references": [
         "Warehouse.Robot",
         "Warehouse.Physics",
+        "Warehouse.Layout",
         "Unity.Robotics.ROSTCPConnector",
         "Unity.Robotics.ROSTCPConnector.Messages",
         "Unity.Robotics.ROSTCPConnector.MessageGeneration"

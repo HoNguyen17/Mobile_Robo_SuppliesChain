@@ -96,7 +96,7 @@ The bridge, `ros_tcp_endpoint` (and `roscore`), and, for RViz, `robot_state_publ
 | Node | One job |
 |------|---------|
 | `astar_planner` | Inflates the raw `/map` by `/nav/inflation_radius` (one inflated copy per radius is cached), snaps a blocked start or goal to a free cell, plans with A* when a goal arrives and publishes `/planned_path`. Reports `aborted` / `no_path` on `/nav/leg_result` when no path exists, and also for a goal that is not in frame `map` or not a number, a `/robot/pose` older than 1 s, or a missing map or pose. Adding the obstacles seen on `/scan` and replanning when the path is blocked are P2 |
-| `path_follower` | Follows `/planned_path` at 20 Hz at `/nav/max_lin` and sends `/cmd_vel`. Stops when `/robot/pose` is older than 0.5 s of sim time. Reports `succeeded` on `/nav/leg_result` when the goal is reached, and `aborted` / `cancelled` after `/nav/cancel` or when Unity restarts its clock (it then carries on and ignores the old latched path). Stopping when the way ahead is blocked (a recovery, reported on `/nav/event`) is P2 |
+| `path_follower` | Follows `/planned_path` at 20 Hz at `/nav/max_lin` and sends `/cmd_vel`. Stops when `/robot/pose` is older than 0.5 s of sim time. Reports `succeeded` on `/nav/leg_result` when the goal is reached, and `aborted` / `cancelled` after `/nav/cancel` or when Unity restarts its clock (it then carries on and ignores the old latched path). Each recovery cycle (ADR-034) is reported on `/nav/event` when it starts clearing |
 
 The logic sits in three plain Python modules without `rospy`, so it is unit tested anywhere: `grid_planner.py` (map, inflation, A*, line of sight), `path_tracker.py` (path state and controller) and `nav_common.py` (result JSON, parameter checks, waiting for `/clock`). Both nodes wait for Unity's first `/clock` message and run on sim time.
 
@@ -193,8 +193,9 @@ All interfaces use **standard ROS types** ([ADR-014](ADR-014-ros-interfaces.md))
 | `/nav/cancel` | `std_msgs/Empty` | mission → follower | on timeout or cancel | Drop the goal and stop |
 | `/planned_path` | `nav_msgs/Path` | planner → follower, mission | per plan | Latched. A new message only when the planner really plans |
 | `/nav/leg_result` | `std_msgs/String` (JSON) | planner, follower → mission | per leg | See below |
-| `/nav/event` | `std_msgs/String` (JSON) | follower → mission | per event | See below. Not published yet (P2) |
-| `/sim/reset_scenario` | `std_msgs/String` | runner → Unity | per episode | Scenario id, e.g. `S-02` |
+| `/nav/manoeuvre_profile` | `std_msgs/Float32MultiArray` | planner → follower | 5 Hz, only with the commit part `execute` | ADR-064 amendment 8: the verified speed profile of the committed manoeuvre while a passing side is set: `[speed m/s, stop distance m (-1: none), predicted gap m]`; `[]` when none is set. The follower drives it when it is at most 0.5 s old |
+| `/nav/event` | `std_msgs/String` (JSON) | follower → mission | per event | See below. One message per recovery cycle, the step `ab_run` counts |
+| `/sim/reset_scenario` | `std_msgs/String` | runner → Unity | per episode | Scenario id, e.g. `S-02`; seeded: `S-06?seed=7`, optionally `&box=on` (ADR-023) and `&mix=realistic\|stress\|blind` (ADR-065, workers who see the robot), each once, in any order |
 | `/sim/attach_item` | `std_msgs/Int32` | mission → Unity | per task | Item id |
 | `/sim/release_item` | `std_msgs/Empty` | mission → Unity | per task | |
 | `/sim/ack` | `std_msgs/String` (JSON) | Unity → mission, runner | per command | See below |
@@ -205,9 +206,9 @@ All interfaces use **standard ROS types** ([ADR-014](ADR-014-ros-interfaces.md))
 | Topic | Fields |
 |-------|--------|
 | `/sim/ack` | `cmd` (`reset_scenario`, `attach_item`, `release_item`), `ok` (bool), `error` (`""` when ok) |
-| `/sim/collision` | `other_tag` (`Wall`, `Shelf`, `Obstacle`, `NPC`; from the Unity tags `WallPanel`, `Shelf`, `NPC`, any other object is `Obstacle`), `sim_time_s`, `x`, `y` (contact point in `map`, robot metres) |
+| `/sim/collision` | `other_tag` (`Wall`, `Shelf`, `Obstacle`, `NPC`; from the Unity tags `WallPanel`, `Shelf`, `NPC`, any other object is `Obstacle`), `sim_time_s`, `x`, `y` (contact point in `map`, robot metres); for a worker contact also `worker_class` (`reactive`, `distracted`, `non-reactive`; ADR-065) |
 | `/nav/leg_result` | `outcome` (`succeeded`, `aborted`), `reason` (`""` when succeeded; otherwise `no_path`, `cancelled`, and `blocked` from P2) |
-| `/nav/event` | `type` (`recovery`), `sim_time_s` |
+| `/nav/event` | `type` (`recovery`), `sim_time_s`, `cycle` (1 to 3 within a leg) |
 
 ### ROS parameters
 
@@ -215,6 +216,8 @@ All interfaces use **standard ROS types** ([ADR-014](ADR-014-ros-interfaces.md))
 |-----------|------|------------------|---------|
 | `/nav/max_lin` | m/s | motion profile → follower | Speed limit of the current leg. Read at every control step. Default 0.26 |
 | `/nav/inflation_radius` | m | motion profile → planner | The robot centre stays at least this far from every obstacle. Read at every plan. Default 0.35 |
+| `/nav/interaction` | `rules` or `manoeuvre` | launch argument `interaction` → planner and follower | How people are passed: the lane change and speed layer of ADR-042 (`rules`, default) or the manoeuvre planner of ADR-044 (an option, not adopted). Read once at start by both nodes |
+| `/nav/manoeuvre_commit` | comma list | launch argument `manoeuvre_commit` → planner and follower | With `manoeuvre`, the parts of ADR-064's commitment (e.g. `hold,side,pivot,release`); empty (default): none. Read once at start |
 | `~snap_distance` | m | launch file → planner | How far a blocked start or goal may move to a free cell. Default 2.0 |
 | `~waypoint_tol` | m | launch file → follower | Arrival distance for corners before the last. Default 0.15 |
 
@@ -293,17 +296,20 @@ stateDiagram-v2
     [*] --> Idle
     Idle --> ToShelf: task received
     ToShelf --> AtShelf: goal reached
-    AtShelf --> ToDropoff: dwell done · item attached · profile set
+    AtShelf --> Attaching: dwell done · attach requested
+    Attaching --> ToDropoff: /sim/ack attach ok · profile set
     ToDropoff --> AtDropoff: goal reached
-    AtDropoff --> Report: dwell done · item released
+    AtDropoff --> Releasing: dwell done · release requested
+    Releasing --> Report: /sim/ack release ok
 
     ToShelf --> Report: fail / timeout
     ToDropoff --> Report: fail / timeout
-    AtShelf --> Report: attach failed
+    Attaching --> Report: ack not ok / no ack in time
+    Releasing --> Report: ack not ok / no ack in time
     Report --> Idle: run reported
 ```
 
-Obstacle avoidance and recovery happen **inside** `ToShelf` and `ToDropoff`, handled by the planner and the follower. The orchestrator only sees the final `succeeded` / `aborted` result and its own leg timeout. On a timeout it publishes `/nav/cancel`.
+Obstacle avoidance and recovery happen **inside** `ToShelf` and `ToDropoff`, handled by the planner and the follower. The orchestrator only sees the final `succeeded` / `aborted` result and its own leg timeout. On a timeout it publishes `/nav/cancel`. In `Attaching` and `Releasing` the robot does not drive: the orchestrator waits for the matching `/sim/ack` (`cmd` `attach_item` or `release_item`) for up to `item_ack_timeout_s` (60 s sim). It ignores acks for other commands. The drop-off leg timer starts at the attach acknowledgement ([ADR-086](ADR-086-mission-waits-for-item-acknowledgement.md)). An attach acknowledgement that names another box counts as a refusal. The drop-off leg limit is `leg_timeout_s` scaled by how much slower than Standard the cargo drives. With auto-start, the node stops dispatching after `max_consecutive_failures` (3) failed runs in a row.
 
 ---
 

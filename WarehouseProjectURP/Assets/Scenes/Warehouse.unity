@@ -77846,7 +77846,7 @@ MonoBehaviour:
   chassisClearance: 0.02
   casterNameContains: caster
   commandTimeout: 0.5
-  keyboardTeleop: 1
+  keyboardTeleop: 0
 --- !u!114 &1642941368
 MonoBehaviour:
   m_ObjectHideFlags: 0

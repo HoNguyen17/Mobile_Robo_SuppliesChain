@@ -9,7 +9,7 @@ import json
 import time
 import glob
 import logging
-from typing import Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 from dataclasses import asdict
 
 from warehouse_mission.models import (
@@ -17,11 +17,28 @@ from warehouse_mission.models import (
     Pose2D,
     RunSummary,
     CATEGORY_STANDARD,
+    ALLOWED_CATEGORIES,
 )
 
 logger = logging.getLogger(__name__)
 
 FALLBACK_BUFFER_DIR = os.path.expanduser("~/.warehouse/pending")
+
+# The operations scene's 144 slots (ADR-085), exported by Unity's "Export Canonical Slot Registry JSON".
+SLOTS_JSON_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "..", "config", "warehouse_slots.json")
+)
+
+
+def load_warehouse_slots(json_path: Optional[str] = None) -> Dict[str, Any]:
+    """The slot manifest, or an empty one if the file is missing or unreadable."""
+    path = json_path or SLOTS_JSON_PATH
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        logger.warning("Failed to load warehouse_slots.json from %s: %s", path, e)
+        return {"slots": []}
 
 
 class TaskManager:
@@ -35,7 +52,11 @@ class TaskManager:
         db_pass: str = "warehouse",
         db_name: str = "warehouse",
         buffer_dir: str = FALLBACK_BUFFER_DIR,
+        ops_box_id: int = 0,
+        slots_json_path: Optional[str] = None,
     ):
+        """ops_box_id 0 (default) keeps the benchmark scene's bundled task. A box id from 1 to 144 is for the
+        operations scene (ADR-085): the bundled task drives to that slot's dock pose and picks that box."""
         self.db_host = db_host
         self.db_port = db_port
         self.db_user = db_user
@@ -45,6 +66,15 @@ class TaskManager:
 
         os.makedirs(self.buffer_dir, exist_ok=True)
         self._db_conn = None
+        self.ops_box_id = int(ops_box_id)
+        self._slots_by_id: Dict[int, Dict[str, Any]] = {}
+        if self.ops_box_id > 0:
+            manifest = load_warehouse_slots(slots_json_path)
+            self._slots_by_id = {int(s["box_id"]): s for s in manifest.get("slots", [])}
+
+    def get_slot_by_id(self, box_id: int) -> Optional[Dict[str, Any]]:
+        """The operations-scene slot holding box_id, or None (always None in the benchmark mode)."""
+        return self._slots_by_id.get(int(box_id))
 
     def _get_db_connection(self):
         """Attempt to establish a MySQL connection using pymysql or mysql.connector."""
@@ -63,7 +93,28 @@ class TaskManager:
             return None
 
     def _get_default_task(self, scenario_id: str = "S-00") -> Task:
-        """Bundled default task per architecture.md §11 (target shelf to HomePoint)."""
+        """Bundled default task per architecture.md §11 (target shelf to HomePoint).
+
+        In the operations scene (ops_box_id > 0) the shelf leg ends at the slot's dock pose, in the aisle in
+        front of the open rack face; ManipulatorCarrier docks the last metre itself. The benchmark scene's
+        shelf point (-3.75, -3.13) lies inside rack R03 there.
+        """
+        if self.ops_box_id > 0:
+            slot = self.get_slot_by_id(self.ops_box_id)
+            if slot is not None:
+                dock = slot["dock_pose_ros"]
+                category = slot.get("category", CATEGORY_STANDARD)
+                if category not in ALLOWED_CATEGORIES:
+                    category = CATEGORY_STANDARD
+                return Task(
+                    task_id=1,
+                    item_id=self.ops_box_id,
+                    category=category,
+                    shelf_pose=Pose2D(x=float(dock["x"]), y=float(dock["y"]), theta=float(dock["theta"])),
+                    dropoff_pose=Pose2D(x=6.32, y=5.87, theta=0.0),
+                    scenario_id=scenario_id,
+                )
+            logger.warning("ops_box_id %d is not in warehouse_slots.json; using the benchmark task", self.ops_box_id)
         return Task(
             task_id=1,
             item_id=1,

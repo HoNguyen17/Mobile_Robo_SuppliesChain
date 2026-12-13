@@ -38,6 +38,14 @@ class SeededBatchTest(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--seed-base") + 1], "1000")
         self.assertEqual(cmd[cmd.index("--first-index") + 1], "7")
 
+    def test_the_box_option_is_passed_to_ab_run_only_when_asked(self):
+        cmd, _ = self._ab_run_cmd(["--seed-base", "1000", "--box"])
+        self.assertIn("--box", cmd)
+        cmd, _ = self._ab_run_cmd(["--seed-base", "1000"])
+        self.assertNotIn("--box", cmd)
+        self.assertTrue(ab_batch.parse_args(["--box"]).box)
+        self.assertFalse(ab_batch.parse_args([]).box)
+
     def test_no_report_skips_the_report(self):
         _, reports = self._ab_run_cmd(["--no-report"])
         self.assertEqual(reports, [])
@@ -82,6 +90,44 @@ class NpcPosesRuleTest(unittest.TestCase):
                 src = f.read()
             self.assertNotIn("PoseArray", src, name)
             self.assertNotIn("npc_poses", src, name)
+
+
+class SimWorkersRuleTest(unittest.TestCase):
+    """ADR-070: /sim/workers (every worker's id, class and true pose) is ground truth like /sim/npc_poses. Only ab_run,
+    the avatar probe (ADR-071) and a future dashboard bridge may name it; no robot node ever does."""
+
+    ALLOWED = {"ab_run.py", "avatar_probe.py", "dashboard_bridge.py"}
+    ROBOT_NODES = ("astar_planner.py", "dstar_planner.py", "planner_node.py", "path_follower.py", "nav_common.py",
+                   "world_model.py", "motion_control.py", "people_predictor.py", "recovery.py", "replan_policy.py")
+
+    def test_only_the_allowed_tools_mention_the_topic_in_ros_code(self):
+        offenders = []
+        for root, dirs, files in os.walk(ROS1_DIR):
+            dirs[:] = [d for d in dirs if d not in ("test", "__pycache__", "build", "devel")]
+            for name in files:
+                if not name.endswith((".py", ".launch", ".yaml", ".xml")) or name in self.ALLOWED:
+                    continue
+                path = os.path.join(root, name)
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    if "sim/workers" in f.read():
+                        offenders.append(os.path.relpath(path, ROS1_DIR))
+        self.assertEqual(offenders, [])
+
+    def test_no_robot_node_reads_it(self):
+        for name in self.ROBOT_NODES:
+            path = os.path.join(ROS1_DIR, "turtlebot_control", "scripts", name)
+            if not os.path.exists(path):
+                continue
+            with open(path, "r", encoding="utf-8") as f:
+                self.assertNotIn("sim/workers", f.read(), name)
+
+    def test_nobody_in_ros_publishes_it(self):
+        for name in self.ALLOWED:
+            path = os.path.join(ROS1_DIR, "turtlebot_control", "scripts", name)
+            if not os.path.exists(path):
+                continue
+            with open(path, "r", encoding="utf-8") as f:
+                self.assertNotRegex(f.read(), r'Publisher\(\s*["\'][^"\']*sim/workers', name)
 
 
 if __name__ == "__main__":

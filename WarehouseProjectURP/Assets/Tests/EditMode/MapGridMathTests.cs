@@ -161,6 +161,46 @@ public class MapGridMathTests
     }
 
     [Test]
+    public void IsClear_keeps_the_clearance_from_cell_edges_as_the_harness_inflation_does()
+    {
+        // 0.05 m cells, one occupied cell at (100, 100): it covers ROS x and y in [0, 0.05) of a grid from -5 m
+        MapGridSpec s = new MapGridSpec(200, 200, 0.05, -5.0, -5.0, Scale);
+        sbyte[] data = new sbyte[s.Count];
+        data[100 * s.Width + 100] = MapGridMath.Occupied;
+
+        Assert.IsFalse(MapGridMath.IsClear(s, data, 0.025, 0.025, 0.0), "the occupied cell itself");
+        Assert.IsTrue(MapGridMath.IsClear(s, data, 0.075, 0.025, 0.0), "next to it, no clearance");
+        // a cell centre 0.175 m from the obstacle's edge (3.5 cells): blocked at 0.2 m, free at 0.15 m
+        Assert.IsFalse(MapGridMath.IsClear(s, data, 0.225, 0.025, 0.2));
+        Assert.IsTrue(MapGridMath.IsClear(s, data, 0.225, 0.025, 0.15));
+        // one cell further, 4.5 cells (0.225 m) from the edge: free at 0.2 m
+        Assert.IsTrue(MapGridMath.IsClear(s, data, 0.275, 0.025, 0.2));
+        // diagonal: edge distance hypot(2.5, 2.5) cells = 0.177 m
+        Assert.IsFalse(MapGridMath.IsClear(s, data, 0.175, 0.175, 0.2));
+        Assert.IsTrue(MapGridMath.IsClear(s, data, 0.175, 0.175, 0.15));
+        Assert.IsFalse(MapGridMath.IsClear(s, data, -5.1, 0.0, 0.2), "outside the grid");
+        Assert.IsTrue(MapGridMath.IsClear(s, data, -4.99, -4.99, 0.2), "at the border, nothing occupied near");
+    }
+
+    [Test]
+    public void LineClear_is_blocked_by_an_occupied_cell_and_by_the_grid_edge()
+    {
+        // a wall of cells at i = 100 (ROS x in [0, 0.05)), j 90..110 (y in [-0.5, 0.55))
+        MapGridSpec s = new MapGridSpec(200, 200, 0.05, -5.0, -5.0, Scale);
+        sbyte[] data = new sbyte[s.Count];
+        for (int j = 90; j <= 110; j++) data[j * s.Width + 100] = MapGridMath.Occupied;
+
+        Assert.IsFalse(MapGridMath.LineClear(s, data, -1.0, 0.0, 1.0, 0.0), "through the wall");
+        Assert.IsTrue(MapGridMath.LineClear(s, data, -1.0, 1.0, 1.0, 1.0), "above it");
+        Assert.IsTrue(MapGridMath.LineClear(s, data, -1.0, 0.0, -0.2, 0.3), "ends before it");
+        Assert.IsFalse(MapGridMath.LineClear(s, data, -1.0, 1.0, 1.0, -1.0), "diagonally through it");
+        Assert.IsFalse(MapGridMath.LineClear(s, data, 0.0, 0.0, 6.0, 0.0), "out of the grid");
+        Assert.IsTrue(MapGridMath.LineClear(s, data, 2.0, 2.0, 2.0, 2.0), "a single free point");
+        Assert.AreEqual(MapGridMath.LineClear(s, data, -1.0, 0.6, 1.0, 0.4), MapGridMath.LineClear(s, data, 1.0, 0.4, -1.0, 0.6),
+                        "the same both ways on this line");
+    }
+
+    [Test]
     public void CellCentreUnity_and_ToMapPose_agree_in_a_non_square_warehouse()
     {
         MapGridSpec s = LongWarehouse();

@@ -30,6 +30,8 @@ class MissionNode:
         parser = argparse.ArgumentParser(description="Warehouse Mission Node")
         parser.add_argument("--scenario", "-s", default=None, help="Scenario ID (e.g. S-00)")
         parser.add_argument("--auto-start", "-a", action="store_true", default=False, help="Auto-dispatch task")
+        parser.add_argument("--ops-box", type=int, default=None,
+                            help="Operations scene only (ADR-085): box id 1-144 to fetch from its slot's dock pose")
         args, _ = parser.parse_known_args()
 
         cli_scenario = args.scenario
@@ -38,7 +40,12 @@ class MissionNode:
         self.scenario_id = cli_scenario if cli_scenario else rospy.get_param("~scenario_id", "S-00")
         self.dwell_time_s = float(rospy.get_param("~dwell_time_s", 3.0))
         self.leg_timeout_s = float(rospy.get_param("~leg_timeout_s", 90.0))
+        self.item_ack_timeout_s = float(rospy.get_param("~item_ack_timeout_s", 60.0))
         self.auto_start = bool(rospy.get_param("~auto_start", cli_auto))
+        # Auto-start stops after this many failed runs in a row (0: no limit). Without it a refused pick was retried
+        # every 20 s without end in the 2026-12-07 operations session.
+        self.max_consecutive_failures = int(rospy.get_param("~max_consecutive_failures", 3))
+        self.auto_stopped = False
 
         self.current_pose = None
         self.sim_time_s = 0.0
@@ -46,7 +53,10 @@ class MissionNode:
         self.has_pose = False
 
         # Component instances
-        self.task_mgr = TaskManager()
+        # 0 keeps the benchmark task; a box id is for the operations scene (ADR-085). Also a CLI flag, because
+        # start_mission.bat and the Unity menu start this node with python3, where ~params do not reach.
+        ops_box_id = args.ops_box if args.ops_box is not None else int(rospy.get_param("~ops_box_id", 0))
+        self.task_mgr = TaskManager(ops_box_id=ops_box_id)
         self.motion_mgr = MotionProfileManager()
         # Label only: it names the planner in the run summaries. bringup_dstar.launch sets the
         # global /nav/planner_name to dstar; _planner_name:=... overrides it for this node.
@@ -72,6 +82,7 @@ class MissionNode:
             release_item_fn=self.release_item,
             leg_timeout_s=self.leg_timeout_s,
             dwell_time_s=self.dwell_time_s,
+            item_ack_timeout_s=self.item_ack_timeout_s,
         )
 
         # Subscribers
@@ -83,6 +94,7 @@ class MissionNode:
         rospy.Subscriber("/nav/leg_result", String, self.on_leg_result)
         rospy.Subscriber("/nav/event", String, self.on_nav_event)
         rospy.Subscriber("/mission/start", String, self.on_mission_start)
+        rospy.Subscriber("/sim/ack", String, self.on_sim_ack)
 
         rospy.loginfo("Mission node initialized: scenario=%s auto_start=%s", self.scenario_id, self.auto_start)
 
@@ -132,6 +144,16 @@ class MissionNode:
         except Exception as e:
             rospy.logwarn("Failed to parse /nav/event: %s", e)
 
+    def on_sim_ack(self, msg: String):
+        try:
+            data = json.loads(msg.data)
+            self.orchestrator.on_item_ack(
+                str(data.get("cmd", "")), bool(data.get("ok", False)), str(data.get("error", "")), self.sim_time_s,
+                item_name=str(data.get("item_name", "")),
+            )
+        except Exception as e:
+            rospy.logwarn("Failed to parse /sim/ack: %s", e)
+
     def on_mission_start(self, msg: String):
         scen = msg.data.strip() or self.scenario_id
         if self.has_pose:
@@ -169,10 +191,15 @@ class MissionNode:
         rate = rospy.Rate(10)
         while not rospy.is_shutdown():
             if self.has_clock and self.has_pose:
-                if self.auto_start and self.orchestrator.state == STATE_IDLE:
-                    self.orchestrator.dispatch_next_task(
-                        self.current_pose[0], self.current_pose[1], self.sim_time_s, self.scenario_id
-                    )
+                if self.auto_start and self.orchestrator.state == STATE_IDLE and not self.auto_stopped:
+                    if self.orchestrator.auto_dispatch_allowed(self.max_consecutive_failures):
+                        self.orchestrator.dispatch_next_task(
+                            self.current_pose[0], self.current_pose[1], self.sim_time_s, self.scenario_id
+                        )
+                    else:
+                        self.auto_stopped = True
+                        rospy.logerr("Auto-start stopped after %d failed runs in a row; start the mission again "
+                                     "once the cause is fixed", self.orchestrator.consecutive_failures)
                 self.orchestrator.step(self.current_pose[0], self.current_pose[1], self.sim_time_s)
             else:
                 rospy.loginfo_throttle(

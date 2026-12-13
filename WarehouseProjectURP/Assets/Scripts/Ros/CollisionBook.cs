@@ -61,9 +61,19 @@ public sealed class CollisionBook
     /// </summary>
     public static string ToJson(string otherTag, double simTimeS, double x, double y)
     {
+        return ToJson(otherTag, simTimeS, x, y, null);
+    }
+
+    /// <summary>
+    /// ADR-065: with a <paramref name="workerClass"/> (a worker contact: reactive, distracted or non-reactive) the JSON
+    /// ends with "worker_class", so contacts can be split by the touched worker's class. Null: the four fields only.
+    /// </summary>
+    public static string ToJson(string otherTag, double simTimeS, double x, double y, string workerClass)
+    {
+        string extra = string.IsNullOrEmpty(workerClass) ? "" : ",\"worker_class\":\"" + workerClass.Replace("\"", "") + "\"";
         return string.Format(CultureInfo.InvariantCulture,
-            "{{\"other_tag\":\"{0}\",\"sim_time_s\":{1},\"x\":{2},\"y\":{3}}}",
-            otherTag, Number(simTimeS), Number(x), Number(y));
+            "{{\"other_tag\":\"{0}\",\"sim_time_s\":{1},\"x\":{2},\"y\":{3}{4}}}",
+            otherTag, Number(simTimeS), Number(x), Number(y), extra);
     }
 
     private static string Number(double value)

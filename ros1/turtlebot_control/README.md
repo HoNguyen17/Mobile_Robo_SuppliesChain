@@ -55,6 +55,7 @@ HomePoint, target shelf, HomePoint, five runs in a row, each leg `succeeded`, st
 |-----------|---------|---------|---------|
 | `/nav/max_lin` | follower, every step | 0.26 | Speed limit (m/s) |
 | `/nav/inflation_radius` | planner, every plan | 0.35 | The robot centre stays this far from every obstacle (m). The footprint reaches 0.257 m from the wheel axis centre |
+| `/nav/interaction` | planner and follower, at start | `rules` | How people are passed: `rules` (lane change and speed layer, ADR-042) or `manoeuvre` (the manoeuvre planner, ADR-044: an option, not adopted). Launch argument `interaction` |
 | `~snap_distance` | planner | 2.0 | How far a blocked start or goal may move to a free cell (m) |
 | `~waypoint_tol` | follower | 0.15 | Arrival distance for corners before the last (m) |
 | `~final_tol` | follower | 0.20 | Arrival distance for the last corner, the goal (m). `PathTracker`'s own default, `FINAL_TOL` in `path_tracker.py`, is 0.10 m and is what the unit tests use; the node overrides it |

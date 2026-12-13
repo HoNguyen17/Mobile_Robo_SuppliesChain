@@ -12,14 +12,26 @@
   <arg name="max_lin"          default="0.26" doc="Speed limit (m/s): the Waffle Pi's top speed"/>
   <arg name="inflation_radius" default="0.35" doc="The robot centre stays this far from every obstacle (m). The footprint reaches 0.257 m"/>
   <arg name="print_map"        default="false" doc="Draw each plan as text in the log (only for small maps)"/>
+  <arg name="interaction"      default="rules" doc="How people are passed: rules (ADR-042) or manoeuvre (ADR-044)"/>
+  <arg name="start_brake"      default="true" doc="ADR-069 (adopted 2026-11-28): hold while a person who stood starts towards the path, with the release rule; false: the robot before ADR-069"/>
+  <arg name="people_net"       default="" doc="With interaction:=manoeuvre, a trained people network (ADR-046), e.g. $(find turtlebot_control)/config/people_net.json; empty: constant velocity"/>
+  <arg name="manoeuvre_weights" default="" doc="With interaction:=manoeuvre, a weight table (ADR-061), e.g. $(find turtlebot_control)/config/manoeuvre_weights.json; empty: the hand table"/>
+  <arg name="manoeuvre_commit" default="" doc="With interaction:=manoeuvre, the commitment parts (ADR-064), e.g. hold,side,pivot,release; empty: none"/>
+  <arg name="wait_scan_pose"   default="true" doc="ADR-087 (adopted 2026-12-08): a scan waits (at most 0.1 s) for a pose stamped at or after it before it is projected; false: the robot before ADR-087"/>
 
   <param name="/use_sim_time" value="true"/>
   <param name="/nav/max_lin" value="$(arg max_lin)"/>
   <param name="/nav/inflation_radius" value="$(arg inflation_radius)"/>
+  <param name="/nav/interaction" value="$(arg interaction)"/>
+  <param name="/nav/start_brake" value="$(arg start_brake)"/>
+  <param name="/nav/people_net" value="$(arg people_net)"/>
+  <param name="/nav/manoeuvre_weights" value="$(arg manoeuvre_weights)"/>
+  <param name="/nav/manoeuvre_commit" value="$(arg manoeuvre_commit)"/>
 
   <node pkg="turtlebot_control" type="dstar_planner.py" name="dstar_planner" output="screen" respawn="true">
     <param name="snap_distance" value="$(arg snap_distance)"/>
     <param name="print_map" value="$(arg print_map)"/>
+    <param name="wait_scan_pose" value="$(arg wait_scan_pose)"/>
   </node>
 
   <node pkg="turtlebot_control" type="path_follower.py" name="path_follower" output="screen" respawn="true"/>

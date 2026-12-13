@@ -7,6 +7,7 @@ from typing import Any, Callable, Optional
 SUCCEEDED = "succeeded"
 ABORTED = "aborted"
 NO_PATH = "no_path"
+NOT_READY = "not_ready"   # the planner could not try (no map, no pose, a stale pose, a wrong frame): not a planning failure
 CANCELLED = "cancelled"
 
 

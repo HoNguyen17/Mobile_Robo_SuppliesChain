@@ -43,9 +43,13 @@ public static class PhysicsStandardMenu
         foreach (Transform t in all)
         {
             if (t.GetComponent<Rigidbody>() == null || IsUnder(t, robot)) continue;
-            if (t.name.ToLowerInvariant().StartsWith(BoxNamePrefix))
+            string lower = t.name.ToLowerInvariant();
+            if (lower.StartsWith(BoxNamePrefix) || lower.StartsWith("warehousecargobox_"))
             {
-                declared += Declare(t.gameObject, false, SurfaceMaterial.Cardboard, standardBox);
+                float mass = t.GetComponent<PhysicalBody>() != null && t.GetComponent<PhysicalBody>().realMassKg > 0f
+                    ? t.GetComponent<PhysicalBody>().realMassKg
+                    : standardBox;
+                declared += Declare(t.gameObject, false, SurfaceMaterial.Cardboard, mass);
             }
         }
 

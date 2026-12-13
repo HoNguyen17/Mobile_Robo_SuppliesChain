@@ -99,6 +99,9 @@ public class WarehousePhysicsSceneTests
         foreach (PhysicalBody body in All<PhysicalBody>())
         {
             if (body.isStatic) continue;
+            // A switched-off body takes no part in the physics, and Unity reports a disabled collider's bounds as zero,
+            // so its density would read as infinite (box001(Clone) is switched off in the local scene on purpose).
+            if (!body.gameObject.activeInHierarchy) continue;
             dynamicBodies++;
             float volume = UnityVolume(body);
             float density = PhysicsStandard.RealDensity(body.realMassKg, volume);

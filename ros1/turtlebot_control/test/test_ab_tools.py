@@ -12,6 +12,7 @@ import contextlib
 import csv
 import html
 import html.parser
+import io
 import json
 import math
 import os
@@ -127,45 +128,27 @@ class TestPlannedParsers(unittest.TestCase):
         self.assertFalse(ab_run.parse_early_replan_line("Some other log message"))
 
     def test_planner_source_format_string_integrity(self):
-        """Fails if format strings in astar_planner.py or dstar_planner.py change."""
+        """Both planners log through planner_node.py (ADR-027): one 'Planned:' format and one early-replan text."""
         base_dir = os.path.normpath(
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts")
         )
-        astar_file = os.path.join(base_dir, "astar_planner.py")
-        dstar_file = os.path.join(base_dir, "dstar_planner.py")
+        with open(os.path.join(base_dir, "planner_node.py"), "r", encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('"Planned: %d corners, %.1f m, %.0f ms, inflation %.2f m (%d dynamic obstacles), planner=%s, expanded=%d, "', src)
+        self.assertIn('"rebuilt=%s, level=%d, search=%.0f ms, prep=%.0f ms, changed=%d, path_ready=%.0f ms, cpu=%.0f ms, '
+                      'reason=%s"', src)   # ADR-032: every search is logged with why its path was or was not taken
+        self.assertIn('TRIGGER_TEXT = "%s"' % ab_run.ASTAR_REPLAN_TRIGGER, src)
+        for name in ("astar_planner.py", "dstar_planner.py"):
+            with open(os.path.join(base_dir, name), "r", encoding="utf-8") as f:
+                self.assertNotIn("Planned:", f.read(), name)   # no planner logs its own format
 
-        with open(astar_file, "r", encoding="utf-8") as f:
-            astar_src = f.read()
-        with open(dstar_file, "r", encoding="utf-8") as f:
-            dstar_src = f.read()
-
-        # Check A* log strings
-        expected_astar_planned = "Planned: %d corners, %.1f m, %.0f ms, inflation %.2f m (%d dynamic obstacles)"
-        expected_astar_early = "Dynamic obstacle detected blocking current planned path ahead! Triggering early replan..."
-        self.assertIn(
-            expected_astar_planned,
-            astar_src,
-            "astar_planner.py 'Planned:' format string has changed!",
-        )
-        self.assertIn(
-            expected_astar_early,
-            astar_src,
-            "astar_planner.py early replan format string has changed!",
-        )
-
-        # Check D* log strings
-        expected_dstar_prefix = "Planned: %d corners, %.1f m, %.0f ms, inflation %.2f m (%d dynamic obstacles), expanded=%d, rebuilt=%s"
-        expected_dstar_early = "Dynamic obstacle detected blocking current planned path ahead! Triggering early replan... (check radius %.2f)"
-        self.assertIn(
-            expected_dstar_prefix,
-            dstar_src,
-            "dstar_planner.py 'Planned:' format string has changed!",
-        )
-        self.assertIn(
-            expected_dstar_early,
-            dstar_src,
-            "dstar_planner.py early replan format string has changed!",
-        )
+    def test_the_shared_planned_line_parses_for_both_planners(self):
+        for kind in ("astar", "dstar"):
+            line = ("Planned: 4 corners, 8.9 m, 42 ms, inflation 0.40 m (12 dynamic obstacles), planner=%s, expanded=850, "
+                    "rebuilt=True, level=0, search=9 ms, prep=20 ms, changed=3, path_ready=45 ms, cpu=40 ms" % kind)
+            parsed = ab_run.parse_planned_line(line)
+            self.assertEqual((parsed["plan_ms"], parsed["expanded"], parsed["rebuilt"], parsed["level"], parsed["search_ms"],
+                              parsed["path_ready_ms"], parsed["dynamic_obs"]), (42.0, 850, True, 0, 9.0, 45.0, 12), kind)
 
 
 # ---------------- 2. Aggregation & Metrics Tests ----------------
@@ -311,6 +294,44 @@ class TestMetricsAggregation(unittest.TestCase):
         # Min valid range is 0.40m. Clearance = 0.40 - 0.257 = 0.143m
         clr = ab_run.compute_min_clearance(scans, footprint_radius=0.257)
         self.assertAlmostEqual(clr, 0.143, places=3)
+
+    def test_min_clearance_is_measured_from_the_footprint_centre_not_from_the_lidar(self):
+        # one return 0.5 m straight ahead of the lidar, one 0.5 m straight behind it (4 beams: 0, 90, 180, 270 degrees)
+        inc = math.pi / 2
+        ahead = [0.5, float("inf"), float("inf"), float("inf")]
+        behind = [float("inf"), float("inf"), 0.5, float("inf")]
+        # the lidar is 0.064 m behind the centre: ahead the obstacle is 0.436 m from the centre, behind 0.564 m
+        self.assertAlmostEqual(ab_run.compute_min_clearance([ahead], angle_min=0.0, angle_increment=inc), 0.436 - 0.257)
+        self.assertAlmostEqual(ab_run.compute_min_clearance([behind], angle_min=0.0, angle_increment=inc), 0.564 - 0.257)
+        self.assertAlmostEqual(ab_run.compute_min_clearance([ahead]), 0.5 - 0.257)   # without angles: the old way
+
+    def test_no_scan_means_an_unknown_clearance_not_contact(self):
+        self.assertIsNone(ab_run.compute_min_clearance([]))
+        self.assertIsNone(ab_run.compute_min_clearance([[float("inf"), 0.05]]))
+        self.assertEqual(ab_run.round_or_blank(None), "")
+        self.assertEqual(ab_run.round_or_blank(0.12345), 0.123)
+
+    def test_route_clearance_leaves_out_the_docking_at_the_goal(self):
+        scans = [[1.0], [0.6], [0.3]]
+        xy = [(0.0, 0.0), (1.0, 0.0), (1.8, 0.0)]   # the last scan is 0.2 m from the goal: the docking
+        kept = ab_run.scans_before_goal(scans, xy + [None], (2.0, 0.0))
+        self.assertEqual(kept, [[1.0], [0.6]])
+        self.assertAlmostEqual(ab_run.compute_min_clearance(kept), 0.6 - 0.257)
+
+    def test_the_cpu_time_of_the_planning_thread_is_parsed_and_summed(self):
+        line = ("Planned: 4 corners, 8.9 m, 120 ms, inflation 0.40 m (44 dynamic obstacles), planner=astar, expanded=3710, "
+                "rebuilt=True, level=0, search=51 ms, prep=13 ms, changed=1680, path_ready=135 ms, cpu=100 ms")
+        p = ab_run.parse_planned_line(line)
+        self.assertEqual(p["cpu_ms"], 100.0)
+        stats = ab_run.aggregate_plan_stats([p, dict(p, cpu_ms=30.0)])
+        self.assertEqual(stats["plan_cpu_ms_total"], 130.0)
+        self.assertEqual(ab_run.aggregate_plan_stats([p, dict(p, cpu_ms=None)])["plan_cpu_ms_total"], "")   # old logs
+
+    def test_a_planner_that_finds_no_path_is_a_failure_but_one_that_could_not_try_is_not(self):
+        self.assertTrue(ab_run.planner_failed_first_plan(("aborted", "no_path")))
+        self.assertFalse(ab_run.planner_failed_first_plan(("aborted", "not_ready")))
+        self.assertFalse(ab_run.planner_failed_first_plan(None))
+        self.assertFalse(ab_run.planner_failed_first_plan(("succeeded", "")))
 
     def test_percentile_helper(self):
         data = [10.0, 20.0, 30.0, 40.0, 50.0]
@@ -1695,7 +1716,8 @@ class TestPermutationInReport(unittest.TestCase):
 class TestSeededProtocol(unittest.TestCase):
     ROBOT = (5.01, -0.05)  # PoseMsgStub
 
-    def _drive(self, scenario="S-04", seed_base=None, first_index=1, repeats=1, npc_xs=(), collisions=(), planners=("/dstar_planner", "/rosout")):
+    def _drive(self, scenario="S-04", seed_base=None, first_index=1, repeats=1, npc_xs=(), collisions=(), planners=("/dstar_planner", "/rosout"),
+               box=False, mix=None):
         """Runs ab_run against the fake rospy; after each goal the fake Unity sends the given worker poses and collisions."""
         with fake_ros_environment(list(planners)) as (fake_rospy, PoseMsgStub):
             orig_sub = fake_rospy.Subscriber
@@ -1731,7 +1753,8 @@ class TestSeededProtocol(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmpdir:
                 rows = ab_run.run_ab_experiment(
                     scenario=scenario, goal_xy=(-3.75, -3.13), repeats=repeats, settle_s=0.1, timeout_s=10.0,
-                    out_dir=tmpdir, custom_label="t", rospy_mod=fake_rospy, seed_base=seed_base, first_index=first_index,
+                    out_dir=tmpdir, custom_label="t", rospy_mod=fake_rospy, seed_base=seed_base, first_index=first_index, box=box,
+                    mix=mix,
                 )
                 with open(os.path.join(tmpdir, "t_runs.csv"), "r", encoding="utf-8", newline="") as f:
                     csv_rows = list(csv.DictReader(f))
@@ -1796,8 +1819,114 @@ class TestSeededProtocol(unittest.TestCase):
         self.assertEqual(ab_run.count_npc_collisions([{"other_tag": "NPC"}, {"other_tag": "Wall"}, {"raw": "x"}, "junk"]), 1)
 
     def test_the_new_columns_are_appended_after_the_old_ones(self):
-        self.assertEqual(ab_run.CSV_COLUMNS[-4:], ["plan_share_pct", "seed", "npc_min_gap_m", "collisions_npc"])
-        self.assertEqual(len(ab_run.CSV_COLUMNS), 45)
+        self.assertEqual(ab_run.CSV_COLUMNS[41:45], ["plan_share_pct", "seed", "npc_min_gap_m", "collisions_npc"])
+        # ADR-021 appended env_kept_median, env_dirty, npc_min_dist_m, encounter; ADR-023 box; ADR-029 plan_cpu_ms_total,
+        # min_clearance_route_m
+        self.assertEqual(ab_run.CSV_COLUMNS[50:54], ["plan_cpu_ms_total", "min_clearance_route_m", "recoveries", "yields"])
+        # ADR-065: the mix, the drawn classes and the worker contacts by class
+        self.assertEqual(ab_run.CSV_COLUMNS[54:59], ["mix", "worker_classes", "collisions_npc_reactive",
+                                                     "collisions_npc_distracted", "collisions_npc_non_reactive"])
+        # ADR-071: the human-driven worker's contacts next to the other classes
+        self.assertEqual(ab_run.CSV_COLUMNS[59], "collisions_npc_human")
+        # ADR-042: the human-like navigation measures of nav_metrics after them
+        self.assertEqual(ab_run.CSV_COLUMNS[60:], list(ab_run.nav_metrics.COLUMNS))
+        self.assertEqual(len(ab_run.CSV_COLUMNS), len(set(ab_run.CSV_COLUMNS)))
+
+    def test_the_human_like_measures_use_unitys_npc_collisions_as_contacts(self):
+        poses = [(0.05 * k, 0.0125 * k, 0.0, 0.0) for k in range(400)]           # 0.25 m/s along +x for 20 s
+        cmds = [(p[0], 0.25, 0.0) for p in poses]
+        workers = [(p[0], [(4.0, 0.6)]) for p in poses]                           # standing beside the route
+        coll = [{"other_tag": "NPC", "sim_time_s": 10.0}, {"other_tag": "Wall", "sim_time_s": 12.0}, {"raw": "x"}]
+        cols = ab_run.nav_columns(poses, cmds, workers, coll, [(0.0, 0.0), (10.0, 0.0)], 0.15)
+        self.assertEqual(set(cols), set(ab_run.nav_metrics.COLUMNS))
+        self.assertEqual((cols["contacts_moving"], cols["contacts_standing"]), (1, 0))   # only the NPC one, while driving
+        self.assertAlmostEqual(cols["detour_ratio"], 0.5, places=2)
+        self.assertEqual(ab_run.nav_columns([], [], [], [], [], 0.15)["reversals"], "")   # no poses: blank
+
+    def test_the_box_option_goes_into_the_reset_message_and_the_box_column(self):
+        rows, csv_rows, resets, _ = self._drive(scenario="S-04", seed_base=100, repeats=2, npc_xs=(6.01,), box=True)
+        self.assertEqual(resets, ["S-04?seed=101&box=on", "S-04?seed=102&box=on"])
+        self.assertEqual([r["box"] for r in rows], ["on", "on"])
+        self.assertEqual([c["box"] for c in csv_rows], ["on", "on"])
+
+    def test_a_seeded_run_without_the_box_says_off_and_a_plain_run_says_nothing(self):
+        rows, _csv, resets, _ = self._drive(scenario="S-04", seed_base=100, npc_xs=(6.01,))
+        self.assertEqual((resets, rows[0]["box"]), (["S-04?seed=101"], "off"))
+        rows, _csv, resets, _ = self._drive(scenario="S-04")
+        self.assertEqual((resets, rows[0]["box"]), (["S-04"], ""))
+
+    def test_the_box_needs_a_seed(self):
+        with self.assertRaises(ValueError):
+            self._drive(scenario="S-04", box=True)
+        self.assertTrue(ab_run.parse_args(["--box", "--seed-base", "1"]).box)
+        self.assertFalse(ab_run.parse_args([]).box)
+
+    def test_the_mix_goes_into_the_reset_message_with_the_drawn_classes(self):
+        # ADR-065: S-04 has one worker; its class is the harness's draw for (seed, 0, mix)
+        from warehouse_eval import worker_model
+        rows, csv_rows, resets, _ = self._drive(scenario="S-04", seed_base=100, repeats=2, npc_xs=(6.01,), mix="stress")
+        self.assertEqual(resets, ["S-04?seed=101&mix=stress", "S-04?seed=102&mix=stress"])
+        self.assertEqual([r["mix"] for r in csv_rows], ["stress", "stress"])
+        self.assertEqual([r["worker_classes"] for r in csv_rows],
+                         [worker_model.seeded_class(s, 0, "stress") for s in (101, 102)])
+        rows, _csv, resets, _ = self._drive(scenario="S-04", seed_base=100, npc_xs=(6.01,), box=True, mix="realistic")
+        self.assertEqual(resets, ["S-04?seed=101&box=on&mix=realistic"])
+        rows, _csv, resets, _ = self._drive(scenario="S-04", seed_base=100, npc_xs=(6.01,))
+        self.assertEqual((resets, rows[0]["mix"], rows[0]["worker_classes"]), (["S-04?seed=101"], "", ""))
+
+    def test_the_mix_needs_a_seed_and_a_known_value(self):
+        with self.assertRaises(ValueError):
+            self._drive(scenario="S-04", mix="stress")
+        with self.assertRaises(ValueError):
+            self._drive(scenario="S-04", seed_base=1, mix="mixed")
+        self.assertEqual(ab_run.parse_args(["--mix", "blind", "--seed-base", "1"]).mix, "blind")
+        self.assertIsNone(ab_run.parse_args([]).mix)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            ab_run.parse_args(["--mix", "mixed"])
+
+    def test_worker_contacts_are_split_by_the_class_unity_names(self):
+        coll = [{"other_tag": "NPC", "sim_time_s": 3.0, "worker_class": "reactive"},
+                {"other_tag": "NPC", "sim_time_s": 5.0, "worker_class": "non-reactive"},
+                {"other_tag": "NPC", "sim_time_s": 9.0, "worker_class": "non-reactive"},
+                {"other_tag": "Wall", "sim_time_s": 6.0}]
+        self.assertEqual(ab_run.npc_collisions_by_class(coll),
+                         {"collisions_npc_reactive": 1, "collisions_npc_distracted": 0, "collisions_npc_non_reactive": 2,
+                          "collisions_npc_human": 0})
+        self.assertEqual(ab_run.npc_collisions_by_class([]),
+                         {"collisions_npc_reactive": 0, "collisions_npc_distracted": 0, "collisions_npc_non_reactive": 0,
+                          "collisions_npc_human": 0})
+        # a Unity build before ADR-065 sends no class: unknown, not counted as any class
+        old = ab_run.npc_collisions_by_class([{"other_tag": "NPC", "sim_time_s": 3.0}])
+        self.assertEqual(set(old.values()), {""})
+        _rows, csv_rows, _resets, _ = self._drive(scenario="S-04", seed_base=100, npc_xs=(6.01,), mix="stress",
+                                                  collisions=coll[:2])
+        self.assertEqual((csv_rows[0]["collisions_npc"], csv_rows[0]["collisions_npc_reactive"],
+                          csv_rows[0]["collisions_npc_non_reactive"]), ("2", "1", "1"))
+
+    def test_a_human_driven_worker_contact_has_its_own_column(self):
+        # ADR-071: the avatar's class "human" is counted, and the simulated classes keep their counts
+        coll = [{"other_tag": "NPC", "sim_time_s": 3.0, "worker_class": "human"},
+                {"other_tag": "NPC", "sim_time_s": 5.0, "worker_class": "reactive"}]
+        self.assertEqual(ab_run.npc_collisions_by_class(coll),
+                         {"collisions_npc_reactive": 1, "collisions_npc_distracted": 0, "collisions_npc_non_reactive": 0,
+                          "collisions_npc_human": 1})
+        self.assertEqual(ab_run.CLASS_COLUMNS["human"], "collisions_npc_human")
+
+    def test_an_unknown_class_no_longer_blanks_the_other_class_columns(self):
+        coll = [{"other_tag": "NPC", "sim_time_s": 3.0, "worker_class": "visitor"},
+                {"other_tag": "NPC", "sim_time_s": 5.0, "worker_class": "reactive"},
+                {"other_tag": "NPC", "sim_time_s": 7.0, "worker_class": "non-reactive"}]
+        out = ab_run.npc_collisions_by_class(coll)
+        self.assertEqual(out, {"collisions_npc_reactive": 1, "collisions_npc_distracted": 0,
+                               "collisions_npc_non_reactive": 1, "collisions_npc_human": 0})
+        self.assertEqual(ab_run.count_npc_collisions(coll), 3)   # the total still counts the unknown one
+        # a contact with no class at all (Unity before ADR-065) still blanks the split
+        self.assertEqual(set(ab_run.npc_collisions_by_class(coll + [{"other_tag": "NPC"}]).values()), {""})
+
+    def test_worker_classes_without_a_mix_or_seed_are_empty(self):
+        self.assertEqual(ab_run.worker_classes(7, 2, None), "")
+        self.assertEqual(ab_run.worker_classes(None, 2, "stress"), "")
+        self.assertEqual(ab_run.worker_classes(7, 3, "blind"), "non-reactive;non-reactive;non-reactive")
 
     def test_cli_accepts_the_seed_arguments(self):
         args = ab_run.parse_args(["--seed-base", "1000", "--first-index", "5"])

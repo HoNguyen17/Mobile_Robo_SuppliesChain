@@ -19,3 +19,5 @@ _claude/
 # Unity test run logs (local output)
 WarehouseProjectURP/nav_results.txt
 WarehouseProjectURP/test_results.txt
+unity_test.log
+Testing/
