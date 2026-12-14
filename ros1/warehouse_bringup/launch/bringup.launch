@@ -58,6 +58,11 @@
   </include>
   <include if="$(arg mission)" file="$(find warehouse_mission)/launch/mission.launch"/>
 
+  <arg name="rosbridge" default="false" doc="ADR-101: rosbridge's WebSocket on port 9090 for the team dashboard (dashboard/); needs ros-noetic-rosbridge-server"/>
+  <include if="$(arg rosbridge)" file="$(find rosbridge_server)/launch/rosbridge_websocket.launch">
+    <arg name="port" value="9090"/>
+  </include>
+
   <node if="$(arg rviz)" pkg="rviz" type="rviz" name="rviz"
         args="-d $(find warehouse_bringup)/rviz/bringup.rviz"/>
 </launch>

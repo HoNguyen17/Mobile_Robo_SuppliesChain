@@ -576,6 +576,17 @@ class PlannerCore:
             raise NoPath("No path found around obstacles")
 
 
+DASHBOARD_PLANNER_IDS = {"astar": "astar", "dstar": "dstar_lite"}   # ADR-101: the team dashboard's planner ids
+
+
+def planner_status(kind: str, stats: "PlanStats", length_m: float) -> Dict[str, object]:
+    """ADR-101: the planner card of the team dashboard (/nav/active_planner, JSON). The planner is chosen at launch;
+    the dashboard only shows it."""
+    return {"algorithm": DASHBOARD_PLANNER_IDS.get(kind, kind), "plan_ms": round(stats.ms, 1),
+            "nodes_expanded": int(stats.expanded), "path_length_m": round(length_m, 2),
+            "local_controller": "regulated_pure_pursuit", "switchable": False}
+
+
 def make_core(maps: InflatedMaps, kind: str) -> PlannerCore:
     return PlannerCore(maps, BACKENDS[kind])
 

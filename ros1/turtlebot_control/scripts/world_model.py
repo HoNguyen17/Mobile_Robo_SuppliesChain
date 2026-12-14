@@ -61,6 +61,9 @@ STAND_LETHAL_S = 2.0        # a person who stopped walking becomes an obstacle (
 # walk round it about 2 s after their stop: they keep the tracker's clock (reports/Best detour round a standing person.md).
 STILL_M = 0.10              # pre_turn.STILL_M
 STILL_KEEP_S = 3.0          # the still clock looks back at most this far
+STILL_LETHAL = False        # ADR-104 (proposed): a person is lethal only when the still clock (centre within STILL_M) has
+#                             also run STAND_LETHAL_S; one the tracker calls standing who still edges forward is pausing.
+#                             Off: the tracker's clock alone (under MOVING_SPEED_MPS for STAND_LETHAL_S)
 EARLY_STILL_S = 1.0
 EARLY_GUARD_COS = 0.3       # walked towards the robot: within about 73 degrees of the direction to it
 EARLY_GUARD_MPS = 0.05      # the robot (its lidar) moved slower than this over the last 0.4 s when they stopped
@@ -117,7 +120,8 @@ class Track:
     def as_dict(self) -> Dict[str, float]:
         return {"id": self.id, "x": round(self.x, 3), "y": round(self.y, 3), "vx": round(self.vx, 3), "vy": round(self.vy, 3),
                 "r": round(self.radius, 3), "moving": self.moving, "confirmed": self.confirmed,
-                "person": self.moving or self.was_moving}
+                "person": self.moving or self.was_moving,
+                "still_s": round(WorldModel.still_s(self), 2)}   # ADR-100 (0 without a history: keep_still off)
 
 
 def _consecutive(raw: Sequence[Tuple[float, float, float]]) -> bool:
@@ -193,6 +197,7 @@ class WorldModel:
         tracker's clock."""
         self.res, self.ox, self.oy, self.width, self.height = res, ox, oy, width, height
         self.early, self.guard = early, guard
+        self.keep_still = False   # ADR-100: keep the position history for the still clock (lane_shift.BESIDE_STILL)
         self.robot_hist = deque()   # (t, lidar x, y) of the last scans (early stand)
         self.memory_s = memory_s
         self.static_grid = None   # the static /map (set by the planner node)
@@ -252,7 +257,7 @@ class WorldModel:
 
         # 3. tracking
         self._track(t, dt, groups, kept_points, cell_groups)
-        if self.early:
+        if self.early or self.keep_still or STILL_LETHAL:   # ADR-100/104: the history alone; the early stand's own effects need early
             self._early(t, lidar_xy)
 
         # 4. memory: every hit cell except those of walking people and of people who only paused (ADR-042)
@@ -435,13 +440,19 @@ class WorldModel:
 
     def standing_people(self) -> List[Track]:
         """People who walked and have now stood still for STAND_LETHAL_S: they work there, the plan goes round them."""
-        return [tr for tr in self.tracks if (self.stood_s(tr) or 0.0) >= STAND_LETHAL_S]
+        return [tr for tr in self.tracks if self._lethal(tr)]
+
+    def _lethal(self, tr: Track) -> bool:
+        """Stood STAND_LETHAL_S on the tracker's clock and, with STILL_LETHAL (ADR-104), on the still clock too."""
+        if (self.stood_s(tr) or 0.0) < STAND_LETHAL_S:
+            return False
+        return not STILL_LETHAL or self.still_s(tr) >= STAND_LETHAL_S
 
     def pausing_people(self) -> List[Track]:
         """People who walked and stopped less than STAND_LETHAL_S ago: a pause (turning round, letting someone
         pass) is not a wall, so they are a soft cost; a pause made the path 'blocked' and the robot detour (S-04)."""
         return [tr for tr in self.tracks if tr.was_moving and not tr.moving
-                and (tr.stopped_since is None or self.stood_s(tr) < STAND_LETHAL_S)]
+                and (tr.stopped_since is None or not self._lethal(tr))]
 
     def classify(self, tr: Track, robot_yaw: float) -> str:
         """How the robot passes a walking person, decided the first time and kept for the track (ADR-042)."""

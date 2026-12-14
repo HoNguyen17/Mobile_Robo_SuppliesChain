@@ -347,6 +347,7 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
 
     core = pc.make_core(maps, kind)
     world = wm.WorldModel(RES, OX, OY, W, H, early=early_stand is not None, guard=early_stand == 'guard')
+    world.keep_still = ls.BESIDE_STILL   # ADR-100
     people_net = ppred.Predictor(ppred.load_net(predictor)) if (predictor and interaction == 'manoeuvre') else None
     predicted = {}                     # track id -> its dict with futures, from the last scan (ADR-046)
     sharing = shp.SharedPeople(seed) if (shared_people and interaction == 'manoeuvre') else None

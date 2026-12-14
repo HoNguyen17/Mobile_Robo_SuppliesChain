@@ -7,6 +7,7 @@ Conforms to docs/architecture.md §3, §5, §6.
 
 import rospy
 import json
+import time
 from std_msgs.msg import String, Empty, Int32
 from geometry_msgs.msg import PoseStamped
 from nav_msgs.msg import Path
@@ -14,7 +15,8 @@ from sensor_msgs.msg import LaserScan
 from rosgraph_msgs.msg import Clock
 
 from warehouse_mission.models import Pose2D
-from warehouse_mission.task_manager import TaskManager
+from warehouse_mission.task_manager import TaskManager, load_warehouse_slots
+from warehouse_mission.start_request import parse_start, state_due
 from warehouse_mission.motion_profile import MotionProfileManager
 from warehouse_mission.metrics_collector import MetricsCollector
 from warehouse_mission.mission_orchestrator import MissionOrchestrator, STATE_IDLE
@@ -70,6 +72,10 @@ class MissionNode:
         self.pub_cancel = rospy.Publisher("/nav/cancel", Empty, queue_size=1)
         self.pub_attach = rospy.Publisher("/sim/attach_item", Int32, queue_size=1)
         self.pub_release = rospy.Publisher("/sim/release_item", Empty, queue_size=1)
+        # ADR-101: the team dashboard shows the mission phase (the orchestrator's state name, plain text)
+        self.pub_mission_state = rospy.Publisher("/mission/state", String, queue_size=1, latch=True)
+        self._state_sent, self._state_sent_at = None, 0.0
+        self._slots = None   # warehouse_slots.json, read at the first dashboard start (ADR-101)
 
         # Build orchestrator
         self.orchestrator = MissionOrchestrator(
@@ -154,12 +160,48 @@ class MissionNode:
         except Exception as e:
             rospy.logwarn("Failed to parse /sim/ack: %s", e)
 
+    def _catalogue(self):
+        """warehouse_slots.json's slots by box id and its drop-off station, read once (ADR-101)."""
+        if self._slots is None:
+            try:
+                manifest = load_warehouse_slots()
+                self._slots = ({int(s["box_id"]): s for s in manifest.get("slots", [])},
+                               manifest.get("dropoff_station"))
+            except Exception as e:
+                rospy.logwarn("warehouse_slots.json not readable (%s): a dashboard start needs its dock pose", e)
+                self._slots = ({}, None)
+        return self._slots
+
     def on_mission_start(self, msg: String):
-        scen = msg.data.strip() or self.scenario_id
-        if self.has_pose:
-            self.orchestrator.dispatch_next_task(
-                self.current_pose[0], self.current_pose[1], self.sim_time_s, scen
-            )
+        """A scenario name (plain text, as before), or the team dashboard's JSON with a box (ADR-101). A start while
+        a mission runs is refused, never pre-empted: a box on the tray must not be carried into a new pick."""
+        text = msg.data.strip()
+        slots, station = self._catalogue() if text.startswith("{") else ({}, None)
+        req = parse_start(text, self.scenario_id, slots, station)
+        if req.error:
+            rospy.logwarn("Mission start refused: %s", req.error)
+            return
+        if not self.has_pose:
+            rospy.logwarn("Mission start refused: no robot pose yet (is Unity in Play?)")
+            return
+        if self.orchestrator.state != STATE_IDLE:
+            rospy.logwarn("Mission start refused: a mission is running (state %s); cancel it first",
+                          self.orchestrator.state)
+            return
+        if req.task is not None:
+            rospy.loginfo("Mission start from the dashboard: box %d (%s), dock (%.2f, %.2f), drop-off (%.2f, %.2f)",
+                          req.task.item_id, req.task.category, req.task.shelf_pose.x, req.task.shelf_pose.y,
+                          req.task.dropoff_pose.x, req.task.dropoff_pose.y)
+        self.orchestrator.dispatch_next_task(
+            self.current_pose[0], self.current_pose[1], self.sim_time_s, req.scenario, task=req.task
+        )
+
+    def publish_state(self):
+        """/mission/state on every change and at least once a second (ADR-101)."""
+        state, now = str(self.orchestrator.state), time.monotonic()
+        if state_due(state, self._state_sent, now, self._state_sent_at):
+            self.pub_mission_state.publish(String(data=state))
+            self._state_sent, self._state_sent_at = state, now
 
     def send_goal(self, pose: Pose2D):
         goal = PoseStamped()
@@ -208,6 +250,7 @@ class MissionNode:
                     self.has_clock,
                     self.has_pose,
                 )
+            self.publish_state()
             rate.sleep()
 
 

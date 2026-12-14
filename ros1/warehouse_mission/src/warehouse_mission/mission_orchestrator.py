@@ -192,14 +192,16 @@ class MissionOrchestrator:
             logger.debug("Ignored /sim/ack %s in state %s", cmd, self.state)
 
     def dispatch_next_task(
-        self, current_x: float, current_y: float, sim_time_s: float, scenario_id: str = "S-00"
+        self, current_x: float, current_y: float, sim_time_s: float, scenario_id: str = "S-00", task=None
     ) -> bool:
-        """Start a new task if idle."""
+        """Start a new task if idle: `task` when given (a box chosen on the team dashboard, ADR-101), else the task
+        manager's next task."""
         if self.state != STATE_IDLE:
             logger.warning("Cannot dispatch: state is %s", self.state)
             return False
 
-        task, _ = self.task_manager.get_next_task(scenario_id)
+        if task is None:
+            task, _ = self.task_manager.get_next_task(scenario_id)
         if not task:
             logger.warning("No task available")
             return False

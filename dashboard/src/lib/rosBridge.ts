@@ -594,6 +594,15 @@ export class RosBridgeClient {
   }
 
   public setPlannerAlgorithm(algo: PlannerAlgorithmId) {
+    // ADR-101: the robot's planner is chosen at launch (A*: Unity menu 1, D* Lite: menu 1D) and
+    // /nav/active_planner reports it; nothing listens to /nav/set_planner. Connected to ROS, the card only shows it.
+    if (!this.demoMode && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (algo !== this.state.activePlanner) {
+        this.addLog('warn', `Thuật toán dẫn đường được chọn khi khởi động ROS (A*: menu 1, D* Lite: menu 1D), không đổi được khi đang chạy. Đang dùng: ${this.state.activePlanner}.`);
+        this.notify();
+      }
+      return;
+    }
     const entry = PLANNER_CATALOG.find((p) => p.id === algo) || PLANNER_CATALOG[3];
     this.state.activePlanner = entry.id;
     this.state.plannerStatus = {

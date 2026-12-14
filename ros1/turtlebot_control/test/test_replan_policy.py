@@ -80,3 +80,39 @@ class PatienceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PersonHoldsTest(unittest.TestCase):
+    """ADR-103: with PERSON_HOLDS a `person` change waits out MIN_SWITCH_INTERVAL_S since the last change."""
+
+    def setUp(self):
+        self.saved = rp.PERSON_HOLDS
+
+    def tearDown(self):
+        rp.PERSON_HOLDS = self.saved
+
+    def test_the_switch_is_built_off(self):
+        self.assertFalse(self.saved)
+
+    def test_off_a_person_change_is_taken_at_once(self):
+        rp.PERSON_HOLDS = False
+        self.assertEqual(rp.decide("check", 100.0, 50.0, 10.5, 10.0, new_person=True), (True, rp.PERSON))
+
+    def test_on_a_person_change_right_after_a_change_is_kept(self):
+        rp.PERSON_HOLDS = True
+        self.assertEqual(rp.decide("check", 100.0, 50.0, 10.5, 10.0, new_person=True), (False, rp.KEPT))
+
+    def test_on_a_person_change_after_the_interval_is_taken(self):
+        rp.PERSON_HOLDS = True
+        t = 10.0 + rp.MIN_SWITCH_INTERVAL_S
+        self.assertEqual(rp.decide("check", 100.0, 50.0, t, 10.0, new_person=True), (True, rp.PERSON))
+
+    def test_on_goal_and_blocked_are_still_taken_at_once(self):
+        rp.PERSON_HOLDS = True
+        self.assertEqual(rp.decide(rp.GOAL, 100.0, 50.0, 10.1, 10.0, new_person=True), (True, rp.GOAL))
+        self.assertEqual(rp.decide(rp.BLOCKED, 100.0, 50.0, 10.1, 10.0, new_person=True), (True, rp.BLOCKED))
+        self.assertEqual(rp.decide("check", None, 50.0, 10.1, 10.0, new_person=True), (True, rp.BLOCKED))
+
+    def test_on_a_change_that_is_not_clearly_cheaper_is_never_taken(self):
+        rp.PERSON_HOLDS = True
+        self.assertEqual(rp.decide("check", 100.0, 99.0, 20.0, 10.0, new_person=True), (False, rp.KEPT))

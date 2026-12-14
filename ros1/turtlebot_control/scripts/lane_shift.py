@@ -81,6 +81,11 @@ DETOUR_CAP_M = 3.0       # about the time of crossing in front of the person ins
 STOPPED_BESIDE = True     # adopted 2026-12-13 by its rule (docs/ADR-099, 1520 pairs on fresh seeds)
 BESIDE_AHEAD_M = 0.5     # = RAMP_MIN_M: at least this far ahead along the path, so the shortest change fits
 BESIDE_MIN_M = 0.407     # nearer to the path than the contact distance: in the way, not beside it
+# ADR-100 (False: ADR-099 as first adopted): the trigger also counts a track the tracker still marks walking as
+# stopped once its still clock (world_model.still_s, the centre within STILL_M) reads BESIDE_STILL_S. The tracker's
+# speed sees a stop about 0.6 s late; by then a worker who stopped 0.6-0.8 m ahead is under BESIDE_AHEAD_M.
+BESIDE_STILL = True      # adopted 2026-12-13 by its rule (docs/ADR-100, 1520 pairs on fresh seeds)
+BESIDE_STILL_S = 0.4     # two lidar updates within 0.10 m: under 0.25 m/s, about 0.2-0.3 s after the true stop
 
 
 def path_length(path: Sequence[Point]) -> float:
@@ -516,8 +521,10 @@ class LaneShift:
         best = None
         for d in tracks:
             pid = int(d["id"])
-            if pid in self.done or d.get("moving") or not d.get("person") or d.get("confirmed") is False:
+            if pid in self.done or not d.get("person") or d.get("confirmed") is False:
                 continue
+            if d.get("moving") and not (BESIDE_STILL and d.get("still_s", 0.0) >= BESIDE_STILL_S):
+                continue                             # walking (ADR-100: unless the still clock already sees the stop)
             s_p, lat_p, _k = project(pts, (d["x"], d["y"]))
             if s_p - s_r < BESIDE_AHEAD_M or s_p + PASSED_M + RAMP_M > length:
                 continue

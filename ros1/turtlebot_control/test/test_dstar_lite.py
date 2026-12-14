@@ -1143,9 +1143,10 @@ class NodeSmokeTest(unittest.TestCase):
             node = mod.DStarPlanner()
             expected_subs = {
                 "/map", "/robot/pose", "/scan", "/move_base_simple/goal", "/nav/replan", "/nav/cancel", "/nav/clear_memory",
+                "/nav/leg_result",   # ADR-102
             }
             expected_pubs = {"/planned_path", "/costmap", "/nav/leg_result", "/nav/tracks", "/nav/tracks_markers",
-                             "/nav/manoeuvre_profile"}
+                             "/nav/manoeuvre_profile", "/nav/active_planner"}   # ADR-101
             self.assertEqual(set(fake_rospy.subscribers.keys()), expected_subs)
             self.assertEqual(set(fake_rospy.publishers.keys()), expected_pubs)
 
@@ -1417,9 +1418,10 @@ class NodeSmokeTest(unittest.TestCase):
             node = mod.AStarPlanner()
             expected_subs = {
                 "/map", "/robot/pose", "/scan", "/move_base_simple/goal", "/nav/replan", "/nav/cancel", "/nav/clear_memory",
+                "/nav/leg_result",   # ADR-102
             }
             expected_pubs = {"/planned_path", "/costmap", "/nav/leg_result", "/nav/tracks", "/nav/tracks_markers",
-                             "/nav/manoeuvre_profile"}
+                             "/nav/manoeuvre_profile", "/nav/active_planner"}   # ADR-101
             self.assertEqual(set(fake_rospy.subscribers.keys()), expected_subs)
             self.assertEqual(set(fake_rospy.publishers.keys()), expected_pubs)
             self.assertTrue(node._get_param_cached("~filter_static_hits", True))

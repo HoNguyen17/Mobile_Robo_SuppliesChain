@@ -20,6 +20,9 @@ MIN_SWITCH_INTERVAL_S = 3.0  # at most one switch per 3 s unless the current pat
 #                              of near-equal cost trade places every second while people moved, and the local planner
 #                              swung between them (Unity S-07, ADR-041)
 PERIODIC_S = 1.0             # how often the planner looks for a better path while a path is followed
+PERSON_HOLDS = False         # ADR-103 (proposed): a `person` change also waits out MIN_SWITCH_INTERVAL_S since the last
+#                              change; off: it is taken at once (ADR-042), which swung the robot back within a second
+#                              of going round a walker who walked on at the same moment (the reciprocal dance)
 
 GOAL, BLOCKED, BETTER, KEPT, PERSON, WAIT = "goal", "blocked", "better", "kept", "person", "wait"
 
@@ -160,8 +163,9 @@ def decide(reason: str, current_cost: Optional[float], new_cost: Optional[float]
     if reason == BLOCKED or current_cost is None:
         return True, BLOCKED
     if new_cost < SWITCH_RATIO * current_cost or current_cost - new_cost >= SWITCH_GAIN_STEPS * STRAIGHT:
-        if new_person:
+        held = now - last_switch < MIN_SWITCH_INTERVAL_S
+        if new_person and not (PERSON_HOLDS and held):
             return True, PERSON
-        if now - last_switch >= MIN_SWITCH_INTERVAL_S:
+        if not held:
             return True, BETTER
     return False, KEPT

@@ -6,6 +6,15 @@ The project is the UC6 warehouse robot: a simulated TurtleBot3 Waffle Pi in Unit
 
 ## Unreleased
 
+### Changed (2026-12-14: ADR-102 adopted)
+- **ADR-102 adopted:** a goal ends at arrival. When the follower reports a leg succeeded within `GOAL_END_M` (0.5 m) of the end of the path for the latest goal, the planner forgets the goal as on a cancel and plans nothing until a new goal arrives (`planner_node.END_AT_ARRIVAL = True`, ROS `/nav/end_goal_at_arrival`; `nav_common.arrival_ends_goal`). Before, the planner kept replanning to a reached goal, so a box dropped on the goal cell made it snap to a free cell and drive the robot off again after a delivery. Live check in the operations scene (boxes 3 and 5 started from the team dashboard): the goal ended at all 4 arrivals and the robot stayed still after each delivery. 13 tests.
+
+### Added (2026-12-13: ADR-101 adopted)
+- **ADR-101 adopted:** the team dashboard (`dashboard/`) talks to our mission node. The mission node publishes the mission phase on `/mission/state` (`std_msgs/String`) and accepts the dashboard's JSON start on `/mission/start` (box id, its dock pose from `warehouse_mission/config/warehouse_slots.json`, the chosen drop-off station; `warehouse_mission/start_request.py`); a start while a mission runs is refused, never pre-empting a box on the tray. The planner node publishes `/nav/active_planner`, which the dashboard's planner card shows; its planner buttons only log, since the planner is chosen at launch. `bringup.launch rosbridge:=true` starts rosbridge (off by default). Live check: box 3 started and delivered from the dashboard, the states in order, three extra starts refused.
+
+### Changed (2026-12-13: ADR-100 adopted)
+- **ADR-100 adopted:** ADR-099's lane change beside a stopped person also counts a track as stopped once its still clock (`world_model.still_s`, the centre within 0.10 m) reads 0.4 s, instead of waiting for the tracker's speed (about 0.6 s late). `lane_shift.BESIDE_STILL = True`, ROS `/nav/lane_beside_still`; `Track.as_dict` carries `still_s`, and `WorldModel.keep_still` keeps the position history without the early stand's other effects. Judged on fresh seeds 59001–59040: realistic judged fast-pass runs 36 → 25, contact runs 73 → 73, S-07 unchanged, time +0.4 % at most (`docs/benchmark-data/20261213_adr100/`). The diagnosis behind it: `research_notes/Corner fast passes/`.
+
 ### Changed (2026-12-08: ADR-087 adopted)
 - **ADR-087 adopted:** the planner waits (at most 0.1 s) for a pose stamped at or after each scan before projecting it; `wait_scan_pose` is true by default in `navigation.launch` and `navigation_dstar.launch` (`wait_scan_pose:=false` gives the robot before). Ghost walking tracks: fresh seeds 38201-38204 replayed, 103 -> 5, none beside a rack; closed loop on seeds 38101-38104, published live 107 -> 2, contact runs 4 / 4 (the same runs, non-reactive walker), reached 60 / 60 in both; median wait 2.4 ms. Criterion 3 failed as first written on seeds 38001-38004 (a detection 0.211 s, exactly one scan, later) and was amended to count scans before the fresh seeds were recorded. Data: `docs/benchmark-data/20261208_adr087/`.
 

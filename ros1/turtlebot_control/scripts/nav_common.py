@@ -16,6 +16,23 @@ def leg_result(outcome: str, reason: str = "") -> str:
     return json.dumps({"outcome": outcome, "reason": reason})
 
 
+GOAL_END_M = 0.5   # ADR-102: a succeeded leg ends the goal when the robot is this near the end of the goal's path
+
+
+def arrival_ends_goal(result_text: str, path_is_for_latest_goal: bool, robot_xy: Optional[Any],
+                      path_end: Optional[Any], end_m: float = GOAL_END_M) -> bool:
+    """ADR-102: whether a /nav/leg_result ends the planner's goal. Only a `succeeded` leg, only when the latest path
+    published belongs to the latest goal (a newer goal means the success is an older leg's), and only with the robot
+    within end_m of that path's end (the follower arrives within 0.20 m, at the rack standoff within 0.32 m)."""
+    try:
+        outcome = json.loads(result_text).get("outcome")
+    except (ValueError, AttributeError, TypeError):
+        return False
+    if outcome != SUCCEEDED or not path_is_for_latest_goal or robot_xy is None or path_end is None:
+        return False
+    return math.hypot(robot_xy[0] - path_end[0], robot_xy[1] - path_end[1]) <= end_m
+
+
 def finite_or(value: Any, default: float, minimum: float) -> float:
     """float(value) if it is a finite number of at least `minimum`, else `default`.
 

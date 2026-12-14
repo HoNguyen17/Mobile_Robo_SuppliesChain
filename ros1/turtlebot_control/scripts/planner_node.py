@@ -29,7 +29,15 @@ from visualization_msgs.msg import Marker, MarkerArray
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dstar_lite import IncrementalInflation  # noqa: E402
 from grid_planner import Grid, InflatedMaps, NoPath, ascii_map  # noqa: E402
-from nav_common import ABORTED, NO_PATH, NOT_READY, costmap_radius, finite_or, leg_result  # noqa: E402
+from nav_common import (  # noqa: E402
+    ABORTED,
+    NO_PATH,
+    NOT_READY,
+    arrival_ends_goal,
+    costmap_radius,
+    finite_or,
+    leg_result,
+)
 from plan_scheduler import GOAL, REPLAN, SCAN_TRIGGER, PlanScheduler, Ticket  # noqa: E402
 from world_model import WorldModel  # noqa: E402
 from lane_shift import LaneShift  # noqa: E402
@@ -44,6 +52,7 @@ from planner_core import (  # noqa: E402
     PlannerCore,
     PoseBuffer,
     make_core,
+    planner_status,
     path_blocked_ahead,
     pose_covers,
     radius_ladder,
@@ -51,6 +60,7 @@ from planner_core import (  # noqa: E402
 )
 
 SNAP_DISTANCE = 2.0  # m, default of ~snap_distance
+END_AT_ARRIVAL = True    # ADR-102 (adopted 2026-12-14): a succeeded leg near the path end ends the goal; /nav/end_goal_at_arrival
 # The map is raw (ADR-012), so the planner must inflate it. Used while /nav/inflation_radius is
 # not set: the footprint reaches 0.257 m from the wheel axis centre, so this leaves about 9 cm.
 DEFAULT_INFLATION = 0.35  # m
@@ -81,6 +91,9 @@ class GridPlannerNode:
         self.poses = PoseBuffer()
         self.scan_waits = []  # type: List[float]   # ADR-087 diagnostics: how long scans waited for their pose
         self.latest_goal = None  # type: Optional[PoseStamped]
+        self.path_goal = None  # type: Optional[PoseStamped]   # ADR-102: the goal the last published path was for
+        self.end_at_arrival = bool(rospy.get_param("/nav/end_goal_at_arrival", END_AT_ARRIVAL))   # ADR-102
+        rospy.loginfo("A goal ends at arrival (ADR-102): %s", "on" if self.end_at_arrival else "off")
         self.current_path_corners = None  # type: Optional[List[Tuple[float, float]]]   # the path published
         self.base_corners = None  # type: Optional[List[Tuple[float, float]]]   # the planner's path under it
         # how people are passed: "rules" (the lane change for an oncoming person, ADR-042) or "manoeuvre" (one search
@@ -111,6 +124,8 @@ class GridPlannerNode:
         lane_shift.HOLD = bool(rospy.get_param("/nav/lane_hold", lane_shift.HOLD))
         lane_shift.STOPPED_BESIDE = bool(rospy.get_param("/nav/lane_beside", lane_shift.STOPPED_BESIDE))   # ADR-099
         rospy.loginfo("Lane change beside a stopped person (ADR-099): %s", "on" if lane_shift.STOPPED_BESIDE else "off")
+        lane_shift.BESIDE_STILL = bool(rospy.get_param("/nav/lane_beside_still", lane_shift.BESIDE_STILL))   # ADR-100
+        rospy.loginfo("Lane change trigger from the still clock (ADR-100): %s", "on" if lane_shift.BESIDE_STILL else "off")
         rospy.loginfo("Lane hold (ADR-089): %s", "on" if lane_shift.HOLD else "off")
         self.gate_cells = []  # type: List[Tuple[int, int]]   # ADR-089: the side gate's cells (lane_shift.side_gate)
         self.last_tracks = []  # type: List[Dict[str, Any]]   # the confirmed tracks of the last scan (for rebase)
@@ -146,6 +161,7 @@ class GridPlannerNode:
         self.costmap_pub = rospy.Publisher("/costmap", OccupancyGrid, queue_size=1, latch=True)
         self.result_pub = rospy.Publisher("/nav/leg_result", String, queue_size=10)
         self.tracks_pub = rospy.Publisher("/nav/tracks", String, queue_size=1)
+        self.planner_status_pub = rospy.Publisher("/nav/active_planner", String, queue_size=1, latch=True)  # ADR-101
         # ADR-064 execute: the verified speed profile of the committed manoeuvre, for the follower (every scan)
         self.profile_pub = rospy.Publisher("/nav/manoeuvre_profile", Float32MultiArray, queue_size=1)
         self.track_markers_pub = rospy.Publisher("/nav/tracks_markers", MarkerArray, queue_size=1)
@@ -155,6 +171,7 @@ class GridPlannerNode:
         rospy.Subscriber("/move_base_simple/goal", PoseStamped, self.on_goal)
         rospy.Subscriber("/nav/replan", Empty, self.on_replan)
         rospy.Subscriber("/nav/cancel", Empty, self.on_cancel)
+        rospy.Subscriber("/nav/leg_result", String, self.on_leg_result)   # ADR-102
         rospy.Subscriber("/nav/clear_memory", Empty, self.on_clear_memory)
         rospy.loginfo("%s_planner ready: send a goal to /move_base_simple/goal", self.KIND)
 
@@ -183,6 +200,7 @@ class GridPlannerNode:
             return  # Unity re-sends the map every second: keep the inflated copies and the searches
         with self.obstacle_lock:
             self.world = WorldModel(grid.res, grid.ox, grid.oy, grid.width, grid.height)
+            self.world.keep_still = lane_shift.BESIDE_STILL   # ADR-100
             self.world.static_grid = grid   # is a stopped person facing a rack? (ADR-040)
             self.obstacle_cells = {}
         self.maps = InflatedMaps(grid)
@@ -422,10 +440,25 @@ class GridPlannerNode:
                 self.obstacle_cells = dict.fromkeys(self.world.obstacle_cells(), rospy.Time.now().to_sec())
                 rospy.loginfo("Recovery: cleared %d remembered obstacle cells.", n)
 
+    def on_leg_result(self, msg: String) -> None:
+        """ADR-102: a succeeded leg ends the goal, as a cancel does, so nothing moves the robot again until a new goal
+        (a kept goal was replanned after the drop-off and the follower drove off again)."""
+        if not self.end_at_arrival:
+            return
+        pose = self.pose
+        with self.path_lock:
+            end = self.base_corners[-1] if self.base_corners else None
+        goal = self.latest_goal
+        robot = (pose.pose.position.x, pose.pose.position.y) if pose is not None else None
+        if arrival_ends_goal(msg.data, goal is not None and self.path_goal is goal, robot, end):
+            self.on_cancel(Empty())   # the same forgetting as /nav/cancel (ADR-016)
+            rospy.loginfo("Leg succeeded at the goal: the goal is done, no more plans until a new goal (ADR-102).")
+
     def on_cancel(self, _msg: Empty) -> None:
         """The leg is over (path_follower reports it): forget the goal and the path (ADR-016)."""
         self.scheduler.cancel()
         self.latest_goal = None
+        self.path_goal = None
         with self.path_lock:
             self.current_path_corners = None
             self.base_corners = None
@@ -536,6 +569,7 @@ class GridPlannerNode:
                 elif self.interaction != "manoeuvre":   # ADR-089: the new base begins at the robot: re-lay the shift
                     self.lane.rebase(corners, start, self.last_tracks)
                 self.base_corners = list(corners)
+                self.path_goal = msg   # ADR-102
                 self.publish_path(self.lane.apply(corners, self._free()))
             path_ready_ms = (time.perf_counter() - t_start) * 1000.0
         # One format for both planners (ab_run.parse_planned_line): the third field is the plan time of PlannerCore.
@@ -547,6 +581,7 @@ class GridPlannerNode:
             stats.level, stats.search_ms, stats.prep_ms, stats.changed_cells, path_ready_ms, stats.cpu_ms, why)
         if not switch:
             return
+        self.planner_status_pub.publish(String(data=json.dumps(planner_status(self.KIND, stats, length))))   # ADR-101
         if corners[-1] != goal:
             rospy.logwarn("Goal (%.2f, %.2f) is blocked or unreachable: snapped to (%.2f, %.2f).",
                           goal[0], goal[1], corners[-1][0], corners[-1][1])
