@@ -1,5 +1,7 @@
 # UC6 Warehouse Robot (Mobile_Robo_SuppliesChain)
 
+> **Team, branch `Nhan-ab-benchmark`:** what changed and how to run it with the dashboard is in **[README-TEAM.md](README-TEAM.md)** (rosbridge now needs `rosbridge:=true`, the mission node `mission:=true`).
+
 ![Warehouse Scene](Documentation/img/0_warehouse.png)
 
 A comprehensive autonomous warehouse logistics robotics simulation built in **Unity 2021 (URP)** on Windows and powered by **ROS 1 Noetic custom Python navigation nodes** running in **WSL2 (Ubuntu 20.04)**. A physical **TurtleBot3 Waffle Pi** robot autonomously navigates warehouse aisles, avoids static and dynamic obstacles with real-time costmap inflation, picks up cargo from target shelves, and delivers it to drop-off stations.
@@ -216,15 +218,14 @@ Choose **one** of the following:
   ```bash
   source /opt/ros/noetic/setup.bash
   source ~/nav_ws/devel/setup.bash
-  roslaunch warehouse_bringup bringup.launch
-  # Optional without RViz window:
-  # roslaunch warehouse_bringup bringup.launch rviz:=false
+  roslaunch warehouse_bringup bringup.launch rosbridge:=true mission:=true
+  # Optional without RViz window: add rviz:=false
   ```
-  *(This starts `rosmaster`, `ROS-TCP-Endpoint` on `:10000`, `turtlebot_control` navigation, `warehouse_mission` orchestrator, and `rosbridge_websocket` on `ws://localhost:9090`.)*
+  *(This starts `rosmaster`, `ROS-TCP-Endpoint` on `:10000` and `turtlebot_control` navigation; `mission:=true` adds the `warehouse_mission` node and `rosbridge:=true` adds `rosbridge_websocket` on `ws://localhost:9090`. Both are off by default. Options A and B start neither, so use Option C for the Web Dashboard. See [README-TEAM.md](README-TEAM.md).)*
 
 ### Step 2: Open & Run Unity (`WarehouseProjectURP`)
 1. Open **Unity Hub** $\to$ open project **`WarehouseProjectURP`** (Editor **`2021.1.11f1`**).
-2. Open scene **`Assets/Scenes/Warehouse.unity`**.
+2. Open scene **`Assets/Scenes/Warehouse.unity`** (to pick and deliver boxes with the arm from the dashboard: **`Assets/Scenes/WarehouseOps.unity`**).
 3. Press the **Play** button (**▶️**) in Unity Editor.
    *(Wait until the top-left HUD / Console shows TCP connected to `127.0.0.1:10000` and `/clock` + `/map` publishing).*
 
@@ -236,7 +237,7 @@ npm run dev
 ```
 Then open your browser at **http://localhost:3000**.
 - The dashboard automatically connects to ROS via `ws://localhost:9090`.
-- Choose a cargo slot (e.g., `B-0003 / R03-L1-P1`), select a planning algorithm in **Planner Selector**, and click **`Chạy Toàn Trình (Tới Kệ → Gắp → Giao)`** to run a full autonomous pick-and-deliver cycle.
+- Choose a cargo slot (e.g., `B-0003 / R03-L1-P1`) and click **`Chạy Toàn Trình (Tới Kệ → Gắp → Giao)`** to run a full autonomous pick-and-deliver cycle.
 
 ### Optional: Headless Mission / Cleanup Scripts
 - **Run default `S-00` mission without Web Dashboard**: Double-click [`start_mission.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/start_mission.bat) or click **`Robotics > Warehouse > 2. Start Mission Node (WSL)`**.
@@ -349,6 +350,9 @@ Mobile_Robo_SuppliesChain/
 | `/sim/attach_item` | `std_msgs/Int32` | ROS | Command to lift cargo onto robot bed |
 | `/sim/release_item` | `std_msgs/Empty` | ROS | Command to deliver cargo at drop-off station |
 | `/sim/ack` | `std_msgs/String` | Unity | Acknowledgment for cargo attachment/release |
+| `/mission/state` | `std_msgs/String` | ROS | Mission phase for the dashboard, on every change and once a second (ADR-101) |
+| `/mission/start` | `std_msgs/String` | Dashboard | JSON start request (box, dock pose, drop-off), or a plain scenario name (ADR-101) |
+| `/nav/active_planner` | `std_msgs/String` | ROS | JSON for the dashboard's planner card; the planner is chosen at launch (ADR-101) |
 
 ---
 
