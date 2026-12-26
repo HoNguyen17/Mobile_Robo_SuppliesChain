@@ -1,6 +1,6 @@
 # UC6 Warehouse Robot (Mobile_Robo_SuppliesChain)
 
-> **Team, branch `Nhan-ab-benchmark`:** what changed and how to run it with the dashboard is in **[README-TEAM.md](README-TEAM.md)** (rosbridge now needs `rosbridge:=true`, the mission node `mission:=true`).
+> **Team: `team-main` is the standard branch (since 2026-12-26).** Start from **[README-TEAM.md](README-TEAM.md)**: what is on the branch, where things are, how to run it with the dashboard, how to test, and how we work on it.
 
 ![Warehouse Scene](Documentation/img/0_warehouse.png)
 
@@ -17,7 +17,7 @@ flowchart LR
     subgraph WSL["WSL2 · Ubuntu 20.04 · ROS Noetic"]
         ENDPOINT["ROS-TCP-Endpoint (:10000)<br/>Bidirectional TCP Bridge"]
         ROSBRIDGE["rosbridge_websocket (:9090)<br/>WebSocket Bridge for Dashboard"]
-        NAV["turtlebot_control (Python)<br/>astar_planner · path_follower<br/>Live 2Hz Costmap · Pure Pursuit"]
+        NAV["turtlebot_control (Python)<br/>A* or D* Lite planner · path_follower<br/>people tracking · lane change · yielding"]
         APP["warehouse_mission (Python)<br/>orchestrator · task_manager · profiles"]
         EVAL["warehouse_eval (Python)<br/>metrics · CSV export · S-00..S-05"]
     end
@@ -43,7 +43,7 @@ flowchart LR
 3. [Step-by-Step Installation Guide](#3-step-by-step-installation-guide)
 4. [Quick Start (Web Dashboard + ROS + Unity)](#4-quick-start-web-dashboard--ros--unity)
 5. [Interactive Testing & Obstacle Avoidance Demo](#5-interactive-testing--obstacle-avoidance-demo)
-6. [Running Automated Tests (135/135 Unit & Integration Tests)](#6-running-automated-tests)
+6. [Running Automated Tests](#6-running-automated-tests)
 7. [Repository Structure](#7-repository-structure)
 8. [ROS Topics & Interface Contract](#8-ros-topics--interface-contract)
 9. [Troubleshooting & FAQ](#9-troubleshooting--faq)
@@ -54,10 +54,10 @@ flowchart LR
 ## 1. Features & Capabilities
 
 - 🤖 **Physical TurtleBot3 Waffle Pi at 4x Physics Scale**: Modeled with realistic differential drive kinematics, dynamic friction, and holding brake ([ADR-010](docs/ADR-010-robot-scale.md), [ADR-011](docs/ADR-011-physics-standard.md), [ADR-015](docs/ADR-015-physical-waffle-pi-body.md)).
-- 🗺️ **High-Performance Grid Planning (A\* + String Pulling)**: 8-connected A* with Octile heuristic and Bresenham line-of-sight smoothing. Never cuts corners into obstacles.
-- ⚡ **Real-Time Dynamic Costmap (Live 2 Hz)**: LiDAR ranges (up to 3.5 m) are dynamically transformed, dilated, extruded into 3D solid footprints, and published to `/costmap` for real-time RViz visualization.
-- 🛡️ **Anti-Scraping Flank Clearance Guard**: Adaptive inflation floor ($\ge 0.28\text{ m}$) and lateral proximity monitoring (`check_flank_obstacle`) prevent the robot chassis and wheels from brushing against obstacles during cornering.
-- 🔄 **Early Automatic Replan**: Detects path blockage up to 3.5 m ahead and replans early without emergency halting.
+- 🗺️ **One planner, two searches**: A\* (default) or D\* Lite on the same pipeline, the same costs and taut smoothing, so a benchmark difference comes from the search alone ([ADR-027](docs/ADR-027-fair-planner-comparison.md)). A cost gradient keeps paths off obstacles ([ADR-031](docs/ADR-031-cost-aware-planning.md)); a new plan replaces the current one only when the path is blocked or the new one is clearly better ([ADR-032](docs/ADR-032-replan-policy.md)).
+- 👀 **A world model from the lidar**: obstacle memory with free-space clearing, and people tracked with a constant-velocity prediction ([ADR-030](docs/ADR-030-world-model.md)); a scan is projected from the pose of its own time ([ADR-087](docs/ADR-087-scan-waits-for-its-pose.md)). The live costmap is on `/costmap`, the tracked people on `/nav/tracks`.
+- 🚶 **People-aware motion**: a lane change for a person walking towards the robot, held until passed ([ADR-042](docs/ADR-042-human-like-navigation.md), [ADR-089](docs/ADR-089-hold-the-lane-change-until-passed.md)) or for a person who stopped beside the path ([ADR-099](docs/ADR-099-lane-change-for-a-person-who-stopped-beside-the-path.md)); a start brake for a person who starts walking towards it ([ADR-069](docs/ADR-069-start-brake-with-release.md)); "after you" for a person who stopped for it ([ADR-079](docs/ADR-079-after-you.md)). Regulated Pure Pursuit with speed zones, yielding and smoothing ([ADR-033](docs/ADR-033-motion-control.md)), a braking-curve goal approach ([ADR-091](docs/ADR-091-braking-curve-goal-approach.md)) and recovery when blocked ([ADR-034](docs/ADR-034-recovery.md)).
+- 🧪 **Measured, not guessed**: an offline harness runs the real navigation modules through thousands of seeded scenarios without Unity ([ADR-035](docs/ADR-035-offline-scenario-harness.md), [ADR-043](docs/ADR-043-benchmark-v2.md)); every behaviour change was judged by a rule fixed before its judging runs. Details: [ros1/turtlebot_control/README.md](ros1/turtlebot_control/README.md).
 - 📦 **Visual Cargo Lifecycle (`ItemCarrier.cs`)**: Smooth parabolic lifting animation mounts cargo onto the robot bed on `/sim/attach_item` and gently unloads it at drop-off stations on `/sim/release_item`.
 - 🎛️ **1-Click Launchers**: Integrated Unity Editor Menu and Windows batch scripts eliminate the need to run manual WSL terminal commands.
 
@@ -212,7 +212,7 @@ Recommended startup order for full system (Unity Physics + ROS 1 Brain + Next.js
 
 ### Step 1: Start ROS 1 Backend (WSL2 Ubuntu 20.04)
 Choose **one** of the following:
-- **Option A — 1-Click Batch File (Windows)**: Double-click [`start_ros.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/start_ros.bat) in the project root.
+- **Option A — 1-Click Batch File (Windows)**: Double-click [`start_ros.bat`](start_ros.bat) in the project root.
 - **Option B — Unity Editor Menu**: Click **`Robotics > Warehouse > 1. Launch ROS System & RViz (WSL)`**.
 - **Option C — Manual WSL Terminal (`Ubuntu-20.04`)**:
   ```bash
@@ -240,8 +240,8 @@ Then open your browser at **http://localhost:3000**.
 - Choose a cargo slot (e.g., `B-0003 / R03-L1-P1`) and click **`Chạy Toàn Trình (Tới Kệ → Gắp → Giao)`** to run a full autonomous pick-and-deliver cycle.
 
 ### Optional: Headless Mission / Cleanup Scripts
-- **Run default `S-00` mission without Web Dashboard**: Double-click [`start_mission.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/start_mission.bat) or click **`Robotics > Warehouse > 2. Start Mission Node (WSL)`**.
-- **Stop all ROS processes cleanly**: Double-click [`stop_ros.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/stop_ros.bat) or click **`Robotics > Warehouse > 3. Clean Stop All ROS (WSL)`**.
+- **Run default `S-00` mission without Web Dashboard**: Double-click [`start_mission.bat`](start_mission.bat) or click **`Robotics > Warehouse > 2. Start Mission Node (WSL)`**.
+- **Stop all ROS processes cleanly**: Double-click [`stop_ros.bat`](stop_ros.bat) or click **`Robotics > Warehouse > 3. Clean Stop All ROS (WSL)`**.
 
 ---
 
@@ -297,26 +297,30 @@ Mobile_Robo_SuppliesChain/
 │   ├── src/components/TaskDispatcher.tsx      # Slot task dispatcher & full-mission trigger
 │   ├── src/components/PlannerSelector.tsx     # Live algorithm switching (A*, D* Lite, etc.)
 │   └── src/lib/rosBridge.ts                   # ROSBridge v2.0 WebSocket client
-├── docs/                                      # PRD, Architecture, ADRs, Test Plan
-│   ├── LOOP_PROGRESS.md                       # Iteration development & optimization logs
+├── README-TEAM.md                             # Team guide: the standard branch, how we work
+├── docs/                                      # PRD, Architecture, ADRs, Test Plan (index: docs/README.md)
+│   ├── manipulator/                           # The group's arm, rack and 240-trial benchmark files
+│   ├── LOOP_PROGRESS.md                       # Historical log of October (not the source of truth)
 │   ├── setup-windows-wsl.md                   # Extended WSL2 setup troubleshooting
 │   └── architecture.md                        # Detailed architecture & sequence diagrams
 ├── infra/                                     # Database Infrastructure
 │   ├── docker-compose.yml                     # MySQL 8 service definition (:3307)
 │   └── .env.example                           # Sample database credentials
 ├── ros1/                                      # ROS 1 Catkin Packages (Built in WSL)
-│   ├── turtlebot_control/                     # A* planner, path follower, flank guard
-│   │   ├── scripts/astar_planner.py           # Real-time costmap inflation & path replanner
-│   │   ├── scripts/path_follower.py           # Lookahead follower with lateral repulsion
-│   │   ├── scripts/path_tracker.py            # Pure pursuit & flank proximity checker
-│   │   └── test/                              # 121 unit & closed-loop tests
+│   ├── turtlebot_control/                     # Navigation (see its README.md)
+│   │   ├── scripts/planner_node.py            # The planner node (astar_planner.py / dstar_planner.py)
+│   │   ├── scripts/planner_core.py            # Shared pipeline: scan -> world model -> costs -> search -> smoothing
+│   │   ├── scripts/world_model.py             # Obstacle memory and people tracking
+│   │   ├── scripts/path_follower.py           # Follower node; controller in motion_control.py
+│   │   ├── learn/                             # Offline tools, judges and studies (not run on the robot)
+│   │   └── test/                              # ~1,600 unit and scenario tests, the offline harness
 │   ├── warehouse_bringup/                     # Launch configuration
 │   │   ├── launch/bringup.launch              # Master launchfile (endpoint, planner, rviz)
 │   │   └── rviz/bringup.rviz                  # Pre-configured RViz display setup
-│   ├── warehouse_mission/                     # Mission Orchestration
-│   │   └── scripts/mission_node.py            # High-level state machine & task dispatch
-│   └── warehouse_eval/                        # Benchmarking & Scenario Evaluation
-│       └── scripts/run_scenario.py            # Automated evaluation runner (S-00..S-05)
+│   ├── warehouse_mission/                     # Mission node (see its README.md)
+│   │   └── scripts/mission_node.py            # Pick and deliver, dashboard start, run reports
+│   └── warehouse_eval/                        # Scenarios, worker model, generated warehouses (see its README.md)
+│       └── config/scenarios.yaml              # The single source of the scenarios (exported to Unity)
 └── WarehouseProjectURP/                       # Unity 2021.1.11f1 Project (Windows)
     ├── Assets/
     │   ├── Scenes/Warehouse.unity             # Primary warehouse simulation scene
@@ -362,7 +366,7 @@ Mobile_Robo_SuppliesChain/
 - **Cause**: A previous ROS launch process is still lingering in the background.
 - **Solution**:
   - In Unity, click **`Robotics > Warehouse > 3. Clean Stop All ROS (WSL)`**, or
-  - Double-click [`stop_ros.bat`](file:///d:/Project/Mobile_Robo_SuppliesChain/stop_ros.bat), or
+  - Double-click [`stop_ros.bat`](stop_ros.bat), or
   - In WSL run: `killall -9 rosmaster roslaunch python3 rviz gzserver 2>/dev/null`.
 
 ### Q2: RViz window does not appear on Windows
@@ -390,7 +394,7 @@ Mobile_Robo_SuppliesChain/
 
 ## 10. Team Workflow & Git Rules
 
-- **Branching**: Develop features in branch `nguyen`, then merge into `main` after verifying automated tests pass.
+- **Branching**: `team-main` is the standard branch. Make a branch from it for each piece of work and open a pull request into `team-main` after the three test suites pass. Full rules: [README-TEAM.md](README-TEAM.md) section 6.
 - **Unity Scenes**: `Assets/Scenes/Warehouse.unity` is binary-like and merges poorly. Always notify the team before editing the scene file.
 - **Ignored Files**: Never commit `infra/.env`, `WarehouseProjectURP/Library/`, `Temp/`, or `Logs/` (already configured in `.gitignore`).
 - **Commits**: Use conventional commits (`feat: ...`, `fix: ...`, `docs: ...`, `test: ...`).

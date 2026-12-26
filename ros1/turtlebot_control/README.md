@@ -1,112 +1,154 @@
-# turtlebot_control
+# turtlebot_control: the robot's navigation
 
-The navigation nodes of the UC6 warehouse robot ([ADR-012](../../docs/ADR-012-custom-python-navigation.md)):
-an A* planner and a path follower for the physical TurtleBot3 Waffle Pi in Unity. Same algorithm and
-structure as the earlier `cube_control` package, now in true robot metres, on simulation time.
+The navigation of the UC6 warehouse robot: our own Python planner and follower for the physical TurtleBot3 Waffle Pi
+in Unity ([ADR-012](../../docs/ADR-012-custom-python-navigation.md), [ADR-015](../../docs/ADR-015-physical-waffle-pi-body.md)).
+No `move_base`. Everything is in robot metres, frame `map`, on simulation time (`/clock` from Unity).
+
+Rule of the package: **the logic lives in plain Python modules without `rospy`**, and the ROS nodes are thin wrappers.
+That is why almost all of it is unit tested without ROS or Unity (`test/`, about 1,600 tests).
+
+## 1. The two nodes that drive the robot
+
+```
+Unity                                 turtlebot_control
+/map, /scan, /robot/pose, /clock --->  planner (astar_planner or dstar_planner)
+                                        |  /planned_path, /nav/tracks, /costmap, /nav/leg_result
+                                        v
+                                      path_follower  ---> /cmd_vel ---> Unity DiffDriveController
+```
 
 | Node | Job |
-|------|-----|
-| `astar_planner.py` | On a goal: inflates the raw `/map`, snaps a blocked start or goal to a free cell, runs A*, smooths the path, publishes `/planned_path`. Reports `aborted` / `no_path` on `/nav/leg_result` when there is none |
-| `path_follower.py` | Follows `/planned_path` at 20 Hz, publishes `/cmd_vel`. Stops when `/robot/pose` is older than 0.5 s. Reports `succeeded` on arrival, `aborted` / `cancelled` after `/nav/cancel` or when Unity restarts its clock |
+|---|---|
+| `astar_planner.py` / `dstar_planner.py` | The planner. Both are the same node (`planner_node.py` + `planner_core.py`); only the search differs: A\* searches again on every plan, D\* Lite repairs one search ([ADR-027](../../docs/ADR-027-fair-planner-comparison.md)). A\* is the default; D\* Lite comes from `bringup_dstar.launch` |
+| `path_follower.py` | Follows `/planned_path` at 20 Hz and publishes `/cmd_vel`: Regulated Pure Pursuit, speed zones near obstacles and people, yielding, smoothing ([ADR-033](../../docs/ADR-033-motion-control.md)) and recovery when blocked ([ADR-034](../../docs/ADR-034-recovery.md)). Reports how each leg ended on `/nav/leg_result` |
 
-The logic is in plain Python modules without `rospy`, so it is unit tested anywhere:
-`grid_planner.py` (map, inflation, A*, line of sight), `path_tracker.py` (path state and controller) and
-`nav_common.py` (result JSON, parameter checks, waiting for `/clock`).
+### What one plan goes through
 
-## Test Runner vs ROS: who drives the robot
+`scan -> kept lidar hits -> world model -> inflated grid -> snap start/goal -> SEARCH -> taut smoothing -> corners`
 
-The robot can be moved in three separate ways. They do not depend on each other.
+| Module | Part |
+|---|---|
+| `planner_core.py` | The shared pipeline: scan to obstacle cells (static map returns filtered out), inflation per radius, snapping, smoothing, costs. A scan waits up to 0.1 s for a pose stamped at or after it ([ADR-087](../../docs/ADR-087-scan-waits-for-its-pose.md)) |
+| `world_model.py` | Obstacle memory with free-space clearing, and people tracked from the lidar with a constant-velocity prediction ([ADR-030](../../docs/ADR-030-world-model.md), start-of-walk restart [ADR-097](../../docs/ADR-097-start-of-walk-velocity-restart.md)) |
+| `grid_planner.py` | Grid, inflation, A\*, line of sight |
+| `dstar_lite.py` | D\* Lite and incremental inflation ([ADR-028](../../docs/ADR-028-optimized-dstar-lite.md)) |
+| `plan_scheduler.py` | One plan at a time, off the ROS callback threads ([ADR-016](../../docs/ADR-016-planner-scheduling.md)) |
+| `replan_policy.py` | A new plan replaces the current one only when the path is blocked or the new one is clearly better ([ADR-032](../../docs/ADR-032-replan-policy.md)) |
+| `lane_shift.py` | Passing people: a lane change for a person walking towards the robot, held until the person is passed ([ADR-042](../../docs/ADR-042-human-like-navigation.md), [ADR-089](../../docs/ADR-089-hold-the-lane-change-until-passed.md)); also beside a person who stopped next to the path ([ADR-099](../../docs/ADR-099-lane-change-for-a-person-who-stopped-beside-the-path.md), [ADR-100](../../docs/ADR-100-lane-change-trigger-sees-the-stop-on-time.md)) |
+| `motion_control.py` | The follower's controller and speed layer, and the braking-curve goal approach ([ADR-091](../../docs/ADR-091-braking-curve-goal-approach.md), [ADR-095](../../docs/ADR-095-goal-approach-allows-for-the-robot-response.md)) |
+| `start_brake.py` | Brake when a standing person starts towards the path, with its release rule ([ADR-069](../../docs/ADR-069-start-brake-with-release.md), [ADR-084](../../docs/ADR-084-start-brake-lets-go-of-a-person-left-behind.md)), and "after you" ([ADR-079](../../docs/ADR-079-after-you.md), [ADR-080](../../docs/ADR-080-after-you-for-a-hesitant-step.md)) |
+| `recovery.py` | Wait, clear the remembered obstacles, back up, replan, give up cleanly |
+| `nav_common.py` | Small shared helpers: result JSON, parameter checks, waiting for `/clock`, a goal ends at arrival ([ADR-102](../../docs/ADR-102-a-goal-ends-at-arrival.md)) |
+| `path_tracker.py` | Path state for the follower (and the older P controller and flank check) |
 
-| Way | What drives the wheels | Needs ROS | What a pass proves |
-|-----|------------------------|-----------|--------------------|
-| Unity Test Runner, EditMode | Nothing moves | No | Maths, physics standard, scene setup (`PhysicsStandardTests`, `PhysicalBodyTests`, `WheelHoldTests`, `WarehousePhysicsSceneTests`, `LaserScannerTests`, `MapGridMathTests`, `CollisionBookTests`, `RosConversionsTests`, `PublishTimerTests`) |
-| Unity Test Runner, PlayMode | Unity only: `DiffDriveController`, and the C# `TurtleBotNavigator` in `RobotNavigatorTests` (it calls `GoToTarget()`) | No | The Waffle Pi body, physics, map building and the built-in navigator work (`RobotDriveTests`, `RobotHoldTests`, `WarehouseMapTests`, `RobotNavigatorTests`). Nothing here tests a ROS node |
-| ROS run (this package) | `astar_planner` + `path_follower` publish `/cmd_vel`, Unity's `CmdVelSubscriber` passes it to `DiffDriveController` | Yes | The ROS navigation drives the same physical robot. `TurtleBotNavigator` is not used |
+The exact file names of the ADRs are in [docs/README.md](../../docs/README.md). If a link above is broken, search
+`docs/` for the ADR number.
 
-```
-Unity                                   ROS (this package)
-/clock, /robot/pose, /map  ---------->  astar_planner  --/planned_path-->  path_follower
-DiffDriveController  <--- /cmd_vel ---------------------------------------'
-```
+## 2. What runs by default, and what is switched off
 
-Hand-over rule: the first `/cmd_vel` makes `CmdVelSubscriber` switch off `TurtleBotNavigator`, so the two never
-fight over the wheels (and `autoStart` is off in the scene). ROS takes only one thing from the navigator: the
-HomePoint and target-shelf coordinates that `RobotPosePublisher` prints in the Unity Console, which you send as goals.
+**Default = the robot as decided.** Every behaviour above is on when you start `bringup.launch` with no arguments.
+Each switch in the code has a comment saying which ADR set it and whether it was adopted, for example
+`lane_shift.HOLD = True  # adopted 2026-12-08 by its rule (docs/ADR-089 ...)`.
 
-So a green Test Runner means the Unity side is right, not that ROS navigation works. The ROS side is covered by the
-unit tests below (no Unity) and by the integrated run in [RUN_STEPS.txt](RUN_STEPS.txt) (Unity Play + `bringup.launch`):
-HomePoint, target shelf, HomePoint, five runs in a row, each leg `succeeded`, stop within `~final_tol` (0.20 m) of the goal, nothing on
-`/sim/collision`. That run was done and reported clean by the project owner on 2026-10-05
-([ADR-015](../../docs/ADR-015-physical-waffle-pi-body.md)). Neither check replaces the other.
+The code also contains candidates that were tried and **not adopted**. They are off and change nothing unless you
+turn them on. Do not turn them on for a demo or a result:
 
-## Topics and parameters
+| Switch | Where | Candidate |
+|---|---|---|
+| `interaction:=manoeuvre` (and `people_net`, `manoeuvre_weights`, `manoeuvre_commit`) | launch argument | The manoeuvre planner (ADR-044) and what was built on it (ADR-046, ADR-061, ADR-064). `rules` is the default |
+| `dither_guard:=B1/B2/B3/B3F` | launch argument, `dither_guard.py` | A guard against dithering in front of an unmapped box (December 2026, failed its held-out test) |
+| `~dropped_soft` | planner parameter, `dropped_cost.py` | A soft cost on cells just removed from the obstacle memory (December 2026, not adopted) |
+| `KEEP_ON_NEW_TRACK`, `OVERLAP_ASSOC`, `MOTION_EVIDENCE`, `EVID_STRONG_CELLS`, `STILL_LETHAL` | `world_model.py` | Tracker variants for unmapped static boxes (ADR-109, ADR-113, ADR-115) and for people who creep (ADR-104) |
+| `STATIC_GRADIENT_X`, `SMOOTH_STATIC_GUARD` | `planner_core.py` | Clearance variants near static boxes (ADR-110) |
+| `PERSON_HOLDS` | `replan_policy.py` | A route change that holds (ADR-103) |
+| `RESTOP_S`, `LEAVE_RELEASE` | `start_brake.py` | More release rules for the start brake (ADR-078, ADR-083) |
+| `HANDOVER_BAND`, `PREDICT_RESPONSE` | `motion_control.py` | Yield hand-over and predicted response (ADR-098, ADR-094) |
+| `CURVE_R_M` | `lane_shift.py` | Curved lane change (ADR-081) |
+| `pre_turn.py`, `escape_moves.py`, `reach_limit.py`, `shared_people.py`, `manoeuvre_policy.py`, `people_hypotheses.py`, `gate_futures.py` | modules | Studies ADR-044 to ADR-067; used only by the harness or by `interaction:=manoeuvre` |
+
+The ADR documents of the candidates that were not adopted are not on this branch (see `learn/README.md`).
+`warning_beacon.py` is the site warning of ADR-060 (accepted, site layer); it is not part of the robot's motion.
+
+## 3. Topics and parameters
 
 | Topic | Type | Direction |
-|-------|------|-----------|
-| `/map` | `nav_msgs/OccupancyGrid` | Unity to planner. Raw (not inflated), 0.05 m cells, frame `map` |
-| `/robot/pose` | `geometry_msgs/PoseStamped` | Unity to planner and follower. Ground truth, frame `map`, simulation time |
-| `/move_base_simple/goal` | `geometry_msgs/PoseStamped` | you (or RViz *2D Nav Goal*) to planner. Frame `map` |
+|---|---|---|
+| `/map` | `nav_msgs/OccupancyGrid` | Unity to planner and follower. Raw (not inflated), 0.05 m cells |
+| `/scan` | `sensor_msgs/LaserScan` | Unity to planner and follower. 360 beams, 3.5 m, 5 Hz |
+| `/robot/pose` | `geometry_msgs/PoseStamped` | Unity to both. Ground truth, simulation time |
+| `/move_base_simple/goal` | `geometry_msgs/PoseStamped` | mission node, `ab_run.py`, or RViz *2D Nav Goal* to planner |
+| `/nav/replan` | `std_msgs/Empty` | follower to planner (plan again now) |
+| `/nav/cancel` | `std_msgs/Empty` | to planner and follower: forget the goal and the path ([ADR-016](../../docs/ADR-016-planner-scheduling.md)) |
 | `/planned_path` | `nav_msgs/Path` | planner to follower. Latched |
 | `/cmd_vel` | `geometry_msgs/Twist` | follower to Unity |
-| `/nav/cancel` | `std_msgs/Empty` | you, the mission node and `ab_run.py` to follower and planners. The planners forget the goal and the path and drop a plan in progress ([ADR-016](../../docs/ADR-016-planner-scheduling.md)) |
-| `/nav/leg_result` | `std_msgs/String` (JSON) | planner and follower to you: `{"outcome": "succeeded"|"aborted", "reason": ""|"no_path"|"cancelled"}` |
+| `/nav/leg_result` | `std_msgs/String` (JSON) | planner and follower: `{"outcome": "succeeded" or "aborted", "reason": ...}` |
+| `/nav/tracks` | `std_msgs/String` (JSON) | planner: the people it tracks (for RViz, recorders and tests) |
+| `/costmap` | `nav_msgs/OccupancyGrid` | planner: the live costmap of the plan being followed ([ADR-017](../../docs/ADR-017-live-costmap-radius.md)) |
+| `/nav/active_planner` | `std_msgs/String` (JSON) | planner: `algorithm`, `plan_ms`, `nodes_expanded`, `path_length_m` for the dashboard ([ADR-101](../../docs/ADR-101-the-team-dashboard-talks-to-our-mission-node.md)) |
 
-| Parameter | Read by | Default | Meaning |
-|-----------|---------|---------|---------|
-| `/nav/max_lin` | follower, every step | 0.26 | Speed limit (m/s) |
-| `/nav/inflation_radius` | planner, every plan | 0.35 | The robot centre stays this far from every obstacle (m). The footprint reaches 0.257 m from the wheel axis centre |
-| `/nav/interaction` | planner and follower, at start | `rules` | How people are passed: `rules` (lane change and speed layer, ADR-042) or `manoeuvre` (the manoeuvre planner, ADR-044: an option, not adopted). Launch argument `interaction` |
-| `~snap_distance` | planner | 2.0 | How far a blocked start or goal may move to a free cell (m) |
-| `~waypoint_tol` | follower | 0.15 | Arrival distance for corners before the last (m) |
-| `~final_tol` | follower | 0.20 | Arrival distance for the last corner, the goal (m). `PathTracker`'s own default, `FINAL_TOL` in `path_tracker.py`, is 0.10 m and is what the unit tests use; the node overrides it |
+| Parameter | Default | Meaning |
+|---|---|---|
+| `/nav/max_lin` | 0.26 | Speed limit (m/s), the Waffle Pi's real limit |
+| `/nav/inflation_radius` | 0.35 | The robot centre stays this far from obstacles (m); the footprint reaches 0.257 m |
+| `/nav/interaction` | `rules` | How people are passed (see section 2) |
+| `~wait_scan_pose` | true | ADR-087; `false` gives the robot before it |
+| `~obstacle_memory_s` | 6.0 | How long cells the lidar cannot see stay in memory (s) |
+| `~snap_distance` | 2.0 | How far a blocked start or goal may move to a free cell (m) |
+| `~final_tol` | 0.20 | Arrival distance for the goal (m) |
 
-## Build and run (WSL, Ubuntu 20.04, ROS Noetic)
+The launch files carry a `doc=` text for every argument: `roslaunch --ros-args warehouse_bringup bringup.launch`.
 
-Use a workspace of its own, so the older packages in `~/catkin_ws` are not touched:
+## 4. Build and run
+
+Set up once (see the root [README.md](../../README.md) section 3): `~/nav_ws/src` holds symlinks to the four packages
+in `ros1/` and ROS-TCP-Endpoint, then `cd ~/nav_ws && catkin_make`. In every terminal:
+`source ~/nav_ws/devel/setup.bash`.
 
 ```bash
-mkdir -p ~/nav_ws/src
+roslaunch warehouse_bringup bringup.launch                         # A*, RViz, no mission node
+roslaunch warehouse_bringup bringup.launch mission:=true rviz:=false
+roslaunch warehouse_bringup bringup.launch rosbridge:=true mission:=true   # with the team dashboard
+roslaunch warehouse_bringup bringup_dstar.launch                   # D* Lite instead of A*
 ```
 
-```bash
-ln -s "/mnt/c/<path to the repo>/ros1/turtlebot_control" ~/nav_ws/src/turtlebot_control
-```
+Then press Play in Unity. To send a goal by hand:
 
 ```bash
-ln -s "/mnt/c/<path to the repo>/ros1/warehouse_bringup" ~/nav_ws/src/warehouse_bringup
-```
-
-```bash
-cd ~/nav_ws && catkin_make
-```
-
-In every terminal: `source ~/nav_ws/devel/setup.bash`. Then, with Unity not yet playing:
-
-```bash
-roslaunch warehouse_bringup bringup.launch
-```
-
-Press Play in Unity. Send a goal and watch the result:
-
-```bash
-rostopic pub -1 /move_base_simple/goal geometry_msgs/PoseStamped "{header: {frame_id: 'map'}, pose: {position: {x: 5.0, y: 2.0, z: 0.0}, orientation: {w: 1.0}}}"
-```
-
-```bash
+rostopic pub -1 /move_base_simple/goal geometry_msgs/PoseStamped "{header: {frame_id: 'map'}, pose: {position: {x: 5.0, y: 2.0}, orientation: {w: 1.0}}}"
 rostopic echo /nav/leg_result
 ```
 
-Other things to try: `rosparam set /nav/max_lin 0.15`, `rostopic pub -1 /nav/cancel std_msgs/Empty "{}"`.
-`roslaunch warehouse_bringup bringup.launch nav:=false` starts only the bridge, the robot model and RViz.
+## 5. Other scripts in `scripts/`
 
-## Tests
+| Script(s) | Use |
+|---|---|
+| `ab_run.py`, `ab_batch.py`, `ab_matrix.py`, `ab_report.py`, `ab_analyze.py`, `ab_recommend.py`, `run_all.py`, `build_deck.py` | The Unity A/B benchmark of A\* against D\* Lite and the milestone 3 campaign. Manual: [README-BENCHMARK.md](../../README-BENCHMARK.md) |
+| `env_fingerprint.py`, `layout_check.py`, `fingerprint_probe.py` | Checks of the benchmark environment ([ADR-021](../../docs/ADR-021-environment-fingerprint-and-layout-check.md)) |
+| `session_live.sh`, `session_ops.sh`, `session_record.sh`, `session_recorder.py` | Record a live Unity session (what the robot knew), for `learn/session_plot.py` and `learn/track_replay.py` |
+| `avatar_probe.py`, `demo_takes.py` | The human-driven worker check ([ADR-071](../../docs/ADR-071-human-driven-worker.md)) and the demo takes ([ADR-070](../../docs/ADR-070-workers-shown-by-class-and-recording-protocol.md)) |
+| `eta_estimate.py`, `nav_metrics.py` | Task ETA ([ADR-075](../../docs/ADR-075-task-eta-with-conformal-ranges.md)); measures of human-like navigation ([ADR-042](../../docs/ADR-042-human-like-navigation.md)) |
+| `benchmark_planners.py` | Planners on a synthetic map (not a simulation result) |
+| `test_rack_accessibility.py` | The group's rack and arm checks (manipulator) |
 
-No ROS and no Unity needed. They run on Windows and in WSL:
+## 6. Tests
+
+No ROS master and no Unity needed. Run them in WSL (Windows Python gives false failures):
 
 ```bash
 cd ros1/turtlebot_control
 python3 -m unittest discover -s test -v
 ```
 
-`test_closed_loop.py` plans on a map and drives a simulated Waffle Pi (speed limits, acceleration ramp, wheel slip,
-30 Hz pose with latency) with the real follower logic, and checks that the footprint circle (0.257 m) never touches a wall.
+How the test folder is organised, and what the offline harness is: [test/README.md](test/README.md).
+The offline tools, judges and studies: [learn/README.md](learn/README.md).
+
+## 7. Unity Test Runner versus a ROS run
+
+| Way | What drives the wheels | Needs ROS | What a pass proves |
+|---|---|---|---|
+| Unity Test Runner, EditMode | nothing moves | no | maths, physics standard, scene setup |
+| Unity Test Runner, PlayMode | Unity only (`DiffDriveController`, the C# `TurtleBotNavigator`) | no | the Waffle Pi body, physics and map building work. No ROS node is tested |
+| ROS run (this package) | the planner and follower publish `/cmd_vel`; Unity's `CmdVelSubscriber` passes it on | yes | the ROS navigation drives the same physical robot |
+
+The first `/cmd_vel` makes `CmdVelSubscriber` switch off `TurtleBotNavigator`, so the two never fight over the wheels.
+A green Test Runner proves the Unity side, not the navigation. Neither replaces the other.
