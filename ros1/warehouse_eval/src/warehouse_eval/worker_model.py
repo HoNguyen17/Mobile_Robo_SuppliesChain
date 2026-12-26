@@ -45,6 +45,10 @@ CORRIDOR_HALF_M = 0.8       # the robot counts as "in my way" within this of the
 EASE_M = 0.5                # the worker slows down over this much gap before the gap it keeps
 SLOW_FACTOR = 0.3           # below this share of the walking speed the worker counts as held up
 STUCK_S = 2.0               # held up this long behind a robot, the worker walks round it
+# ADR-105: workers of varied patience, a declared yardstick variant (never the default): each worker's STUCK_S drawn
+# log-uniform on this range from (seed, worker index), median 2.0 s; scenario_harness.run(worker_stuck_s="spread")
+PATIENCE_RANGE_S = (0.8, 5.0)
+PATIENCE_SALT = 5           # salt SALT_BASE + 8 * index + 5: unused by the class (0) and reaction (1-4) draws
 ROUND_FACTOR = 0.6          # ... at this share of the walking speed, with up to ROUND_SIDE_M to the side
 ROUND_SIDE_M = 0.7
 ROUND_GAP_M = 0.08          # ... and only while this gap to the robot is left (no room to the side: the worker waits)
@@ -86,6 +90,13 @@ def seeded_reaction(seed: int, index: int, mix: str) -> Optional[Dict[str, Any]]
         r[key] = lo + (hi - lo) * seeded_unit(seed, SALT_BASE + 8 * index + 1 + j)
     r["class"] = cls
     return r
+
+
+def seeded_patience(seed: int, index: int) -> float:
+    """ADR-105: the patience (s held up before walking round the robot) of worker `index` in a run with this seed,
+    log-uniform on PATIENCE_RANGE_S. Only for the declared "spread" variant; the default is STUCK_S for everyone."""
+    lo, hi = PATIENCE_RANGE_S
+    return lo * (hi / lo) ** seeded_unit(seed, SALT_BASE + 8 * index + PATIENCE_SALT)
 
 
 class WorkerSim:

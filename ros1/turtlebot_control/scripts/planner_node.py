@@ -40,6 +40,9 @@ from nav_common import (  # noqa: E402
 )
 from plan_scheduler import GOAL, REPLAN, SCAN_TRIGGER, PlanScheduler, Ticket  # noqa: E402
 from world_model import WorldModel  # noqa: E402
+import dither_guard  # noqa: E402
+import dropped_cost  # noqa: E402
+import planner_core  # noqa: E402
 from lane_shift import LaneShift  # noqa: E402
 import lane_shift  # noqa: E402
 from manoeuvre_planner import ManoeuvrePlanner, load_weights, parse_commit, profile_message  # noqa: E402
@@ -85,6 +88,25 @@ class GridPlannerNode:
     def __init__(self) -> None:
         self.snap_distance = finite_or(rospy.get_param("~snap_distance", SNAP_DISTANCE), SNAP_DISTANCE, 0.0)
         self.print_map = rospy.get_param("~print_map", False)  # draw the path as text
+        # dropped-cell soft cost (development candidate, not adopted): off unless ~dropped_soft is set
+        planner_core.DROPPED_SOFT = bool(rospy.get_param("~dropped_soft", False))
+        planner_core.DROPPED_K = int(rospy.get_param("~dropped_soft_k", planner_core.DROPPED_K))
+        self.dropped = None  # type: Optional[dropped_cost.DroppedCells]
+        # dither guard (development candidate, not adopted): off unless ~dither_guard is B1, B2, B3 or B3F
+        sel = dither_guard.SELECTED
+        self.guard_cfg = dict(mode=rospy.get_param("~dither_guard", "") or None,
+                              window_s=float(rospy.get_param("~dither_window_s", sel["window_s"])),
+                              min_switches=int(rospy.get_param("~dither_min_switches", sel["min_switches"])),
+                              max_progress_m=float(rospy.get_param("~dither_max_progress_m", sel["max_progress_m"])),
+                              hold_s=float(rospy.get_param("~dither_hold_s", sel["hold_s"])),
+                              capped=bool(rospy.get_param("~dither_capped", sel["capped"])))
+        self.guard = dither_guard.DitherGuard(**self.guard_cfg)   # an unknown mode stops the node (ValueError)
+        if self.guard.gates_soft and not planner_core.DROPPED_SOFT:
+            rospy.logwarn("Dither guard %s lays the dropped-cell soft cost: ~dropped_soft turned on.", self.guard.mode)
+            planner_core.DROPPED_SOFT = True
+        planner_core.DITHER_GUARD = self.guard.mode
+        if self.guard.mode:
+            rospy.logwarn("Dither guard %s on (development candidate): %s", self.guard.mode, self.guard_cfg)
         self.maps = None  # type: Optional[InflatedMaps]
         self.planner = None  # type: Optional[PlannerCore]
         self.pose = None  # type: Optional[PoseStamped]
@@ -202,6 +224,11 @@ class GridPlannerNode:
             self.world = WorldModel(grid.res, grid.ox, grid.oy, grid.width, grid.height)
             self.world.keep_still = lane_shift.BESIDE_STILL   # ADR-100
             self.world.static_grid = grid   # is a stopped person facing a rack? (ADR-040)
+            self.dropped = None
+            if planner_core.DROPPED_SOFT:   # the deletion record feeds the dropped-cell soft cost
+                self.world.record_deletions = True
+                self.dropped = dropped_cost.DroppedCells(self.world.memory_s)
+            self.guard = dither_guard.DitherGuard(**self.guard_cfg)
             self.obstacle_cells = {}
         self.maps = InflatedMaps(grid)
         self.planner = make_core(self.maps, self.KIND)
@@ -272,13 +299,33 @@ class GridPlannerNode:
             # ADR-030: the lidar clears what it sees through; a moving worker is a tracked disc, not a trail of cells;
             # cells the lidar cannot see are forgotten after obstacle_memory_s (default 6.0 s)
             world.memory_s = float(self._get_param_cached("~obstacle_memory_s", 6.0))
+            dropped = self.dropped
+            blockers_before = dropped_cost.blocker_snapshot(world) if dropped is not None else None
+            guard = self.guard
+            mem_before, last_t_before = (dict(world.memory), world.last_t) if guard.releases else (None, None)
             world.update(t_scan, lidar_xy, robot[2], msg.ranges, msg.angle_min, msg.angle_increment, msg.range_max,
                          new_cells, kept)
+            if mem_before is not None:   # B3F: the memory cells the lidar saw through in this update
+                freed_now = dither_guard.seen_through_cleared(
+                    world, mem_before, last_t_before, t_scan, lidar_xy, robot[2], msg.ranges, msg.angle_min,
+                    msg.angle_increment, msg.range_max)
+            soft_before = set(dropped.cells()) if (dropped is not None and mem_before is not None) else None
+            if dropped is not None:   # cells the track rules just removed: a soft cost for a short time
+                dropped.hold_s = world.memory_s
+                dropped.update(world, t_scan, lidar_xy, robot[2], msg.ranges, msg.angle_min, msg.angle_increment,
+                               msg.range_max, new_cells, dropped_cost.classify(world, blockers_before))
+            if mem_before is not None:   # B3F: and the soft cells it saw through
+                freed_now |= dither_guard.soft_seen_free(
+                    world, soft_before, dropped, last_t_before, t_scan, lidar_xy, robot[2], msg.ranges,
+                    msg.angle_min, msg.angle_increment, msg.range_max, new_cells)
+                guard.on_scan(t_scan, freed_now, world.memory)
             curr_cells = world.obstacle_cells()
             self.obstacle_cells = dict.fromkeys(curr_cells, now)
             # ADR-042: walking people are not in the plan (the speed layer waits for them, an oncoming one is passed by
             # a lane change); only static things and people who stand are lethal (obstacle_cells), with a soft ring
-            self.predicted_cells = world.people_layers((robot[0], robot[1]), robot[2])
+            guard = self.guard   # B1/B3: the dropped-cell soft cost only while the dither guard is active
+            lay = dropped if (dropped is not None and (not guard.gates_soft or guard.active(t_scan))) else None
+            self.predicted_cells = dropped_cost.layers(world.people_layers((robot[0], robot[1]), robot[2]), lay)
             if world.take_blocker_cleared():
                 # a person who blocked the way walks again (the lidar saw them go): plan now, and take a clearly
                 # cheaper path at once (ADR-042)
@@ -556,6 +603,20 @@ class GridPlannerNode:
         if new_cost is not None and not is_goal:
             new_cost += rp.turn_cost(corners, start, yaw)   # ADR-042: keep the direction of travel
         switch, why = rp.decide(reason, cur_cost, new_cost, now, self.last_switch_time, new_person, wait)
+        freed = False
+        if switch and why == dither_guard.BETTER and self.guard.releases and self.guard.active(now) and self.guard.freed:
+            # B3F: does the new path pass a freed cell? The blocked-path test at its radius (as on_scan's check)
+            radius = (max(0.05, stats.radius - 0.02) if self._get_param_cached("~blocked_use_plan_radius", True)
+                      else 0.38)
+            with self.obstacle_lock:
+                world = self.world
+                pts = [world.centre(c) for c in self.guard.freed] if world is not None else []
+            freed = bool(pts) and path_blocked_ahead(corners, pts, start, radius, LIDAR_RANGE_M)
+        switch, why = self.guard.filter(now, switch, why, freed)   # dither guard B2/B3: a cheaper-path switch held
+        if switch:
+            self.guard.on_switch(now, why, math.hypot(goal[0] - start[0], goal[1] - start[1]))
+        elif why == dither_guard.HELD:
+            rospy.loginfo("Dither guard: a cheaper-path switch held (until %.1f s).", self.guard.until)
         path_ready_ms = (time.perf_counter() - t_start) * 1000.0
         length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(corners, corners[1:]))
         if switch:

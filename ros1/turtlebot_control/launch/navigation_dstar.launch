@@ -18,6 +18,7 @@
   <arg name="manoeuvre_weights" default="" doc="With interaction:=manoeuvre, a weight table (ADR-061), e.g. $(find turtlebot_control)/config/manoeuvre_weights.json; empty: the hand table"/>
   <arg name="manoeuvre_commit" default="" doc="With interaction:=manoeuvre, the commitment parts (ADR-064), e.g. hold,side,pivot,release; empty: none"/>
   <arg name="wait_scan_pose"   default="true" doc="ADR-087 (adopted 2026-12-08): a scan waits (at most 0.1 s) for a pose stamped at or after it before it is projected; false: the robot before ADR-087"/>
+  <arg name="dither_guard"     default="" doc="Development candidate, not adopted: the dither guard, B3 for the selected variant (also B1, B2); empty: off"/>
 
   <param name="/use_sim_time" value="true"/>
   <param name="/nav/max_lin" value="$(arg max_lin)"/>
@@ -32,6 +33,7 @@
     <param name="snap_distance" value="$(arg snap_distance)"/>
     <param name="print_map" value="$(arg print_map)"/>
     <param name="wait_scan_pose" value="$(arg wait_scan_pose)"/>
+    <param name="dither_guard" value="$(arg dither_guard)"/>
   </node>
 
   <node pkg="turtlebot_control" type="path_follower.py" name="path_follower" output="screen" respawn="true"/>

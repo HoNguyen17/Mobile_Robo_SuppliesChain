@@ -78,6 +78,44 @@ START_DISP_M = 0.08
 START_UPDATES = 2
 START_GAP_S = 0.25          # consecutive updates: at most this far apart (one scan is 0.2 s)
 
+# ADR-109 (development, all off by default: the robot as launched is unchanged). An unmapped box was taken for a person
+# in every ADR-108 replay, and the rules for people then removed the box cells the lost plans went through.
+KEEP_ON_NEW_TRACK = False   # F1: a new (unconfirmed) track withholds its new cells from the memory but no longer pops
+#                             the cells already remembered (those of things that stood still); it refreshes them
+OVERLAP_ASSOC = False       # F2: a cluster left over after the gate matches a left-over track whose last cells it
+#                             overlaps (one object, one track); the centre is re-anchored, the jump is not read as speed
+OVERLAP_MIN_CELLS = 1
+MOTION_EVIDENCE = False     # F3: a track moves only with free-space evidence besides its speed: a cell it covered in the
+#                             last EVID_WINDOW_S seen free now, or a cell it covers now seen free in that window. Free
+#                             means a real return more than EVID_FREE_MARGIN_M beyond the cell, or no return on two scans
+#                             in a row (one missing return proves nothing); a return short of the cell never counts.
+#                             A box never frees its own cells, nor stands where a ray passed, whatever face is seen.
+EVID_WINDOW_S = 1.0
+EVID_FREE_MARGIN_M = 0.075
+EVID_MIN_CELLS = 2          # cells of evidence in one scan
+EVID_MIN_POINTS = 3         # ... from a track whose own hit points fill at least this many cells (a sliver of a face
+#                             seen at a grazing angle carries none: beams aimed at it slip past the edge)
+EVID_SCANS, EVID_MIN_SCANS = 3, 2   # onset: evidence in EVID_MIN_SCANS of the last EVID_SCANS scans
+EVID_HOLD_S = 1.0           # once moving, it stays so while there was evidence in the last EVID_HOLD_S
+EVID_STRONG_CELLS = None    # F3s (ADR-109 step 2): one scan with at least this many cells of evidence starts motion alone
+#                             (a track score, not M-of-N). None: off. Set in development to the largest n on any box scan
+#                             of the real development placements (3) plus a margin of 2, before the gate was re-run.
+MEMORY_S = 6.0              # F4: the time limit for cells the lidar cannot see (the planner node sets ~obstacle_memory_s)
+
+# ADR-115 V1 (development, off by default: the robot as launched is unchanged). An object may delete remembered cells
+# only after it has shown motion by free-space evidence (docs/ADR-115, sections 3 and 4). The moving label, the track
+# association and every rule for reacting to people stay as they are; only when an object's cells stop being written to
+# the memory changes. "off": the baseline. "on": V1's memory is the robot's memory. "shadow" (ADR-115 step 1): the
+# baseline drives; V1's evidence and memory are kept beside it on the same scans and tracks (v1_memory), for the record.
+V1_MEMORY = "off"
+V1_SCANS = 5                # section 4, step 2: seen free in each of the last 5 scans in a row ...
+V1_NEIGHBOURS = 2           # ... the cell and every cell within 2 cells of it (a 5 x 5 block)
+V1_MARGIN_M = 0.15          # step 1: seen free when the beam returns from more than d + 0.15 m (CLEAR_MARGIN_M)
+V1_UNSEEN_S = 6.0           # step 3: the status ends after 6 s neither seen free nor hit ...
+V1_HIT_SCANS = 5            # ... or after a hit in 5 scans in a row
+V1_EVID_CELLS = 2           # step 4: the object's own points lie in at least 2 cells confirmed free before the scan
+V1_EVID_SCANS, V1_EVID_MIN = 3, 2   # step 5: motion shown after evidence in 2 of its last 3 scans (kept while tracked)
+
 
 @dataclass
 class Track:
@@ -97,6 +135,12 @@ class Track:
     yielding: Optional[bool] = None                   # early stand: looked as if they stopped for the robot
     raw: deque = field(default_factory=lambda: deque(maxlen=START_UPDATES + 1))   # ADR-097: (t, cx, cy) per update
     start_walk: bool = False                          # ADR-097: the raw centre moved START_DISP_M over the last 2 updates
+    pcell_hist: deque = field(default_factory=deque)  # ADR-109 F3: (t, cells of the hit points) of the last EVID_WINDOW_S
+    evid: deque = field(default_factory=deque)        # ADR-109 F3: times of the scans with free-space evidence
+    evidenced: bool = False                           # ADR-109 F3: free-space evidence that it moves
+    v1_evid: deque = field(default_factory=lambda: deque(maxlen=V1_EVID_SCANS))   # ADR-115 V1: evidence, last 3 scans
+    v1_shown: bool = False                            # ADR-115 V1: has shown motion (kept while tracked)
+    v1_blocker: set = field(default_factory=set)      # ADR-115 V1 shadow: blocker_cells of V1's own memory
 
     def __post_init__(self) -> None:
         if not self.raw:
@@ -112,7 +156,8 @@ class Track:
 
     @property
     def moving(self) -> bool:
-        return self.confirmed and (self.speed >= MOVING_SPEED_MPS or (START_RESTART and self.start_walk))
+        return self.confirmed and (self.speed >= MOVING_SPEED_MPS or (START_RESTART and self.start_walk)) and \
+            (not MOTION_EVIDENCE or self.evidenced)
 
     def at(self, dt: float) -> Point:
         return self.x + self.vx * dt, self.y + self.vy * dt
@@ -169,9 +214,11 @@ def cluster_points(points: Sequence[Point], eps: float = CLUSTER_EPS_M) -> List[
 
 
 def seen_through(cell_xy: Point, origin: Point, yaw: float, ranges: Sequence[float], angle_min: float,
-                 angle_increment: float, range_max: float, margin: float = CLEAR_MARGIN_M) -> bool:
+                 angle_increment: float, range_max: float, margin: float = CLEAR_MARGIN_M,
+                 no_return_free: bool = True) -> bool:
     """True when the beam pointing at cell_xy returns from more than margin beyond it, or returns nothing: the lidar
-    sees through the cell, so it is free now. A cell beyond the lidar range, or not covered by a beam, is not judged."""
+    sees through the cell, so it is free now. A cell beyond the lidar range, or not covered by a beam, is not judged.
+    no_return_free=False (ADR-109 F3): only a real return beyond the cell counts."""
     dx, dy = cell_xy[0] - origin[0], cell_xy[1] - origin[1]
     d = math.hypot(dx, dy)
     if d > range_max - margin or d < 1e-6 or angle_increment == 0.0 or not ranges:
@@ -183,23 +230,145 @@ def seen_through(cell_xy: Point, origin: Point, yaw: float, ranges: Sequence[flo
         return False
     r = ranges[k]
     if r is None or not math.isfinite(r) or r > range_max:
-        return True   # no return along this beam: nothing in the way up to the range limit
+        return no_return_free   # no return along this beam: nothing in the way up to the range limit
     return r > d + margin
+
+
+def beam_state(cell_xy: Point, scan) -> int:
+    """ADR-109 F3: what the beam pointing at cell_xy shows in scan (t, origin, yaw, ranges, angle_min, angle_increment,
+    range_max): 1 a real return more than EVID_FREE_MARGIN_M beyond the cell, 0 no return at all, -1 anything else
+    (a return at or before the cell, out of range, no beam)."""
+    _t, origin, yaw, ranges, angle_min, angle_increment, range_max = scan
+    dx, dy = cell_xy[0] - origin[0], cell_xy[1] - origin[1]
+    d = math.hypot(dx, dy)
+    if d > range_max - EVID_FREE_MARGIN_M or d < 1e-6 or angle_increment == 0.0 or not ranges:
+        return -1
+    rel = math.atan2(dy, dx) - yaw - angle_min
+    k = int(round(rel / angle_increment)) % len(ranges) if abs(angle_increment * len(ranges)) >= 2 * math.pi - 1e-3 \
+        else int(round(rel / angle_increment))
+    if not 0 <= k < len(ranges):
+        return -1
+    r = ranges[k]
+    if r is None or not math.isfinite(r) or r > range_max:
+        return 0
+    return 1 if r > d + EVID_FREE_MARGIN_M else -1
+
+
+def seen_free(cell_xy: Point, scan, before) -> bool:
+    """ADR-109 F3: free in scan: a real return beyond the cell, or no return in scan and in the scan before it too
+    (one missing return proves nothing: a dark surface may return nothing once; a return short of it never counts)."""
+    st = beam_state(cell_xy, scan)
+    return st == 1 or (st == 0 and before is not None and beam_state(cell_xy, before) == 0)
+
+
+class FreeEvidence:
+    """ADR-115 V1, section 4, steps 1 to 3: which cells are confirmed free. Per scan, every cell within the lidar range is
+    judged by the beam that points at its centre (the same beam index as `seen_through`):
+      hit       a scan point of any object, rack or wall (any finite return within range) lies in the cell;
+      seen free no hit, and the beam returns from more than d + V1_MARGIN_M, or returns nothing;
+      not seen  anything else: a return at or in front of the cell, d above range_max - V1_MARGIN_M, no beam.
+    A cell becomes confirmed free when it and every cell within V1_NEIGHBOURS of it were seen free in each of the last
+    V1_SCANS scans in a row (one hit or one "not seen" sets a cell's run back to zero; a cell out of range is not
+    seen). The status ends after a hit in V1_HIT_SCANS scans in a row, or V1_UNSEEN_S neither seen free nor hit; a hit
+    in a neighbour does not end it. observe() judges a scan, commit() applies it: the evidence of a scan (step 4) reads
+    the status from before that scan. numpy, imported only when V1 is used."""
+
+    def __init__(self, res: float, ox: float, oy: float, width: int, height: int) -> None:
+        import numpy as np
+        self.np = np
+        self.res, self.ox, self.oy, self.width, self.height = res, ox, oy, width, height
+        self.free_run = np.zeros((width, height), np.int16)
+        self.hit_run = np.zeros((width, height), np.int16)
+        self.last_obs = np.full((width, height), -np.inf)
+        self.confirmed = np.zeros((width, height), bool)
+        self._scan = None
+
+    def observe(self, t: float, origin: Point, yaw: float, ranges: Sequence[float], angle_min: float,
+                angle_increment: float, range_max: float) -> None:
+        np = self.np
+        x, y = origin
+        n = len(ranges)
+        if n == 0 or angle_increment == 0.0:
+            self._scan = (t, None)
+            return
+        rr = np.array([float('inf') if (r is None or not math.isfinite(r)) else float(r) for r in ranges])
+        reach = int(math.ceil(range_max / self.res)) + 1
+        ci, cj = int(math.floor((x - self.ox) / self.res)), int(math.floor((y - self.oy) / self.res))
+        i0, i1 = max(0, ci - reach), min(self.width, ci + reach + 1)
+        j0, j1 = max(0, cj - reach), min(self.height, cj + reach + 1)
+        if i0 >= i1 or j0 >= j1:
+            self._scan = (t, None)
+            return
+        ii, jj = np.meshgrid(np.arange(i0, i1), np.arange(j0, j1), indexing='ij')
+        dx = self.ox + (ii + 0.5) * self.res - x
+        dy = self.oy + (jj + 0.5) * self.res - y
+        d = np.hypot(dx, dy)
+        k = np.rint((np.arctan2(dy, dx) - yaw - angle_min) / angle_increment).astype(np.int64)
+        if abs(angle_increment * n) >= 2 * math.pi - 1e-3:
+            k = np.mod(k, n)
+            valid = np.ones(k.shape, bool)
+        else:
+            valid = (k >= 0) & (k < n)
+            k = np.clip(k, 0, n - 1)
+        r = rr[k]
+        no_return = ~np.isfinite(r) | (r > range_max)
+        hit = np.zeros(k.shape, bool)
+        a = yaw + angle_min + np.arange(n) * angle_increment
+        ret = np.isfinite(rr) & (rr <= range_max)
+        hi = np.floor((x + rr[ret] * np.cos(a[ret]) - self.ox) / self.res).astype(np.int64) - i0
+        hj = np.floor((y + rr[ret] * np.sin(a[ret]) - self.oy) / self.res).astype(np.int64) - j0
+        inside = (hi >= 0) & (hi < i1 - i0) & (hj >= 0) & (hj < j1 - j0)
+        hit[hi[inside], hj[inside]] = True
+        free = ~hit & valid & (d >= 1e-6) & (d <= range_max - V1_MARGIN_M) & (no_return | (r > d + V1_MARGIN_M))
+        self._scan = (t, (i0, i1, j0, j1, hit, free))
+
+    def is_confirmed(self, c: Cell) -> bool:
+        return 0 <= c[0] < self.width and 0 <= c[1] < self.height and bool(self.confirmed[c[0], c[1]])
+
+    def commit(self) -> None:
+        np = self.np
+        if self._scan is None:
+            return
+        t, win = self._scan
+        self._scan = None
+        free_run, hit_run = np.zeros_like(self.free_run), np.zeros_like(self.hit_run)   # out of range: not seen
+        if win is not None:
+            i0, i1, j0, j1, hit, free = win
+            cap = max(V1_SCANS, V1_HIT_SCANS)
+            free_run[i0:i1, j0:j1] = np.where(free, np.minimum(self.free_run[i0:i1, j0:j1] + 1, cap), 0)
+            hit_run[i0:i1, j0:j1] = np.where(hit, np.minimum(self.hit_run[i0:i1, j0:j1] + 1, cap), 0)
+            lo = self.last_obs[i0:i1, j0:j1]
+            lo[free | hit] = t
+        self.free_run, self.hit_run = free_run, hit_run
+        conf = self.confirmed & (hit_run < V1_HIT_SCANS) & (t - self.last_obs <= V1_UNSEEN_S + 1e-9)   # step 3
+        if win is not None:                                                                              # step 2
+            m = V1_NEIGHBOURS
+            ok = free_run >= V1_SCANS
+            pad = np.zeros((i1 - i0 + 2 * m, j1 - j0 + 2 * m), bool)
+            a0, a1, b0, b1 = max(0, i0 - m), min(self.width, i1 + m), max(0, j0 - m), min(self.height, j1 + m)
+            pad[a0 - (i0 - m):a1 - (i0 - m), b0 - (j0 - m):b1 - (j0 - m)] = ok[a0:a1, b0:b1]
+            block = np.ones((i1 - i0, j1 - j0), bool)
+            for di in range(2 * m + 1):
+                for dj in range(2 * m + 1):
+                    block &= pad[di:di + i1 - i0, dj:dj + j1 - j0]
+            conf[i0:i1, j0:j1] |= block
+        self.confirmed = conf
 
 
 class WorldModel:
     """Obstacle memory with clearing, plus the tracker. `update` once per scan; `obstacle_cells` is what the planner
     inflates: the remembered cells and the current disc of every moving track."""
 
-    def __init__(self, res: float, ox: float, oy: float, width: int, height: int, memory_s: float = 6.0,
+    def __init__(self, res: float, ox: float, oy: float, width: int, height: int, memory_s: Optional[float] = None,
                  early: bool = False, guard: bool = True) -> None:
         """early: the early stand (development, not adopted); guard: with it, people who may be yielding keep the
-        tracker's clock."""
+        tracker's clock. memory_s: None takes MEMORY_S (6 s)."""
         self.res, self.ox, self.oy, self.width, self.height = res, ox, oy, width, height
         self.early, self.guard = early, guard
         self.keep_still = False   # ADR-100: keep the position history for the still clock (lane_shift.BESIDE_STILL)
         self.robot_hist = deque()   # (t, lidar x, y) of the last scans (early stand)
-        self.memory_s = memory_s
+        self.memory_s = MEMORY_S if memory_s is None else memory_s
+        self.scans = deque()      # ADR-109 F3: (t, origin, yaw, ranges, angle_min, angle_increment, range_max), last second
         self.static_grid = None   # the static /map (set by the planner node)
         self.memory = {}  # type: Dict[Cell, float]   # cell -> last seen (sim time)
         self.tracks = []  # type: List[Track]
@@ -208,6 +377,10 @@ class WorldModel:
         self._next_id = 1
         self.last_t = None  # type: Optional[float]
         self.cleared = 0    # cells cleared by the last update (diagnostics)
+        self.v1 = None      # ADR-115 V1: FreeEvidence, made at the first update with V1_MEMORY "on" or "shadow"
+        self.v1_memory = {}  # type: Dict[Cell, float]   # ADR-115 V1 "shadow": V1's memory beside the robot's
+        self.record_deletions = False   # ADR-115 recorder: keep, per update, the cells each track deleted (diagnostics)
+        self.deleted = {}   # memory name ("robot", "v1") -> {track id: cells deleted through it in the last update}
 
     # -- geometry
     def cell_of(self, x: float, y: float) -> Optional[Cell]:
@@ -243,6 +416,12 @@ class WorldModel:
             self.reset()   # the simulation clock restarted
         dt = 0.0 if self.last_t is None else max(0.0, t - self.last_t)
         self.last_t = t
+        mode = V1_MEMORY                       # ADR-115 V1: read at run time, like the other switches
+        if mode not in ("off", "on", "shadow"):
+            raise ValueError("V1_MEMORY must be 'off', 'on' or 'shadow', not %r" % (mode,))
+        v1 = mode != "off"
+        if v1 and self.v1 is None:
+            self.v1 = FreeEvidence(self.res, self.ox, self.oy, self.width, self.height)
 
         # 1. free-space clearing, then the time limit for what the lidar cannot see
         before = len(self.memory)
@@ -250,43 +429,98 @@ class WorldModel:
                        if s >= t - self.memory_s and not seen_through(self.centre(c), lidar_xy, yaw, ranges, angle_min,
                                                                         angle_increment, range_max)}
         self.cleared = before - len(self.memory)
+        if mode == "shadow":                   # ADR-115: V1's own memory, by the same unchanged rule
+            self.v1_memory = {c: s for c, s in self.v1_memory.items()
+                              if s >= t - self.memory_s and not seen_through(self.centre(c), lidar_xy, yaw, ranges,
+                                                                               angle_min, angle_increment, range_max)}
 
         # 2. clusters of this scan's kept hits, with their cells
         groups = cluster_points(kept_points)
         cell_groups = self._cells_by_group(groups, kept_points, hit_cells, cells_per_point)
 
         # 3. tracking
+        if MOTION_EVIDENCE:   # ADR-109 F3: this scan, for the free-space evidence of this and the next scans
+            self.scans.append((t, tuple(lidar_xy), yaw, ranges, angle_min, angle_increment, range_max))
+            while self.scans and t - self.scans[0][0] > EVID_WINDOW_S + 1e-6:
+                self.scans.popleft()
+        if v1:                # ADR-115 V1: judge this scan's cells; the status changes only after the evidence (commit)
+            self.v1.observe(t, lidar_xy, yaw, ranges, angle_min, angle_increment, range_max)
         self._track(t, dt, groups, kept_points, cell_groups)
+        if v1:
+            self.v1.commit()
         if self.early or self.keep_still or STILL_LETHAL:   # ADR-100/104: the history alone; the early stand's own effects need early
             self._early(t, lidar_xy)
 
-        # 4. memory: every hit cell except those of walking people and of people who only paused (ADR-042)
+        # 4. memory: every hit cell except those of walking people and of people who only paused (ADR-042); under
+        # ADR-115 V1 only once they have shown motion
+        if mode == "shadow":
+            self.deleted = {}
+            self._memory_step(self.memory, t, hit_cells, False, "blocker_cells", True, "robot")
+            self._memory_step(self.v1_memory, t, hit_cells, True, "v1_blocker", False, "v1")
+        else:
+            self.deleted = {}
+            self._memory_step(self.memory, t, hit_cells, mode == "on", "blocker_cells", True, "robot")
+
+    def _memory_step(self, memory: Dict[Cell, float], t: float, hit_cells: Sequence[Cell], v1: bool,
+                     blocker: str, signal: bool, name: str) -> None:
+        """Step 4 of update on one memory. v1=False: the baseline's rules. v1=True: ADR-115 V1 (section 3): a track
+        that has shown motion follows the baseline's rules; one that has not keeps its cells written while labelled
+        moving or pausing, and while not yet confirmed (fewer than CONFIRM_HITS scans) writes no new cell but keeps and
+        refreshes the old ones. blocker: the track attribute holding the cells a lethal person filled (one per memory);
+        signal: a cleared blocker tells the planner (take_blocker_cleared), for the memory that drives only."""
+        record = self.record_deletions
+        dels = {}   # type: Dict[int, set]
         moving_cells = set()
+        withheld = set()   # ADR-109 F1 / ADR-115 V1: the cells of a new track, not remembered but not popped either
+        owner = {}         # cell -> track id whose cells are popped (record only)
         pausing = {tr.id for tr in self.pausing_people()}
         for tr in self.tracks:
+            if tr.last_t != t:
+                continue
+            if v1 and not tr.v1_shown:
+                if not tr.confirmed:
+                    withheld.update(tr.cells)
+                continue           # labelled moving or pausing without motion shown, or anything else: written
             # a track not yet confirmed (its first CONFIRM_HITS scans, about 0.4 s) is not remembered either: until the
             # tracker knows whether it is a box or a person walking in, remembering it left a lethal ghost of the
             # person for memory_s and the planner changed the path round it (Unity S-07). Boxes are remembered as soon
             # as they are confirmed; the speed layer's field sees every lidar point meanwhile.
-            if (tr.moving or tr.id in pausing or not tr.confirmed) and tr.last_t == t:
-                moving_cells.update(tr.cells)
+            if tr.moving or tr.id in pausing or not tr.confirmed:
+                if KEEP_ON_NEW_TRACK and not tr.confirmed and not (tr.moving or tr.id in pausing):
+                    withheld.update(tr.cells)
+                else:
+                    moving_cells.update(tr.cells)
+                    if record:
+                        for c in tr.cells:
+                            owner.setdefault(c, tr.id)
+        withheld -= moving_cells
         # a person who stood long enough to block the way (lethal) and walks again: the lidar has seen them leave, so
         # the cells they filled are free now (they may be out of view, behind a rack, and would stay remembered for
-        # memory_s), and the planner hears it at once (take_blocker_cleared) to take back the shorter way (ADR-042)
+        # memory_s), and the planner hears it at once (take_blocker_cleared) to take back the shorter way (ADR-042).
+        # Under ADR-115 V1 only once they have shown motion; until then the list is kept.
         standing = {tr.id for tr in self.standing_people()}
         for tr in self.tracks:
+            cells = getattr(tr, blocker)
             if tr.id in standing and tr.last_t == t:
-                tr.blocker_cells.update(tr.cells)
-            elif tr.moving and tr.blocker_cells:
-                for c in tr.blocker_cells:
-                    self.memory.pop(c, None)
-                tr.blocker_cells = set()
-                self._blocker_cleared = True
+                cells.update(tr.cells)
+            elif tr.moving and cells and (not v1 or tr.v1_shown):
+                for c in cells:
+                    if memory.pop(c, None) is not None and record:
+                        dels.setdefault(tr.id, set()).add(c)
+                setattr(tr, blocker, set())
+                if signal:
+                    self._blocker_cleared = True
+        for c in withheld:      # ADR-109 F1: what was remembered stays, and is refreshed while it is seen
+            if c in memory:
+                memory[c] = t
         for c in hit_cells:
-            if c not in moving_cells:
-                self.memory[c] = t
+            if c not in moving_cells and c not in withheld:
+                memory[c] = t
         for c in moving_cells:
-            self.memory.pop(c, None)
+            if memory.pop(c, None) is not None and record:
+                dels.setdefault(owner.get(c), set()).add(c)
+        if record:
+            self.deleted[name] = dels
 
     def _cells_by_group(self, groups: List[List[int]], points: Sequence[Point], cells: Sequence[Cell],
                         per_point: int) -> List[List[Cell]]:
@@ -320,12 +554,21 @@ class WorldModel:
     def _track(self, t: float, dt: float, groups: List[List[int]], points: Sequence[Point],
                cell_groups: List[List[Cell]]) -> None:
         clusters = []
+        pcells = []   # ADR-109 F3: the cells of each cluster's own hit points (not the 3 x 3 blocks round them)
+        v1 = V1_MEMORY != "off" and self.v1 is not None
+        v1cells = []  # ADR-115 V1: the same cells, for the evidence of section 4, step 4
         for idx, cells in zip(groups, cell_groups):
             xs = [points[k][0] for k in idx]
             ys = [points[k][1] for k in idx]
             cx, cy = sum(xs) / len(xs), sum(ys) / len(ys)
             r = max(math.hypot(x - cx, y - cy) for x, y in zip(xs, ys)) + self.res
             clusters.append((cx, cy, min(TRACK_RADIUS_MAX_M, max(TRACK_RADIUS_MIN_M, r)), cells))
+            if MOTION_EVIDENCE or v1:
+                own = {c for c in (self.cell_of(x, y) for x, y in zip(xs, ys)) if c is not None}
+                if MOTION_EVIDENCE:
+                    pcells.append(own)
+                if v1:
+                    v1cells.append(own)
         # greedy nearest-neighbour association on the predicted positions
         pairs = []
         for ti, tr in enumerate(self.tracks):
@@ -341,12 +584,99 @@ class WorldModel:
                 continue
             used_t.add(ti)
             used_c.add(ci)
+            if MOTION_EVIDENCE:
+                self._evidence(self.tracks[ti], t, pcells[ci])
+            if v1:
+                self._v1_evidence(self.tracks[ti], v1cells[ci])
             self._correct(self.tracks[ti], t, clusters[ci])
+        if OVERLAP_ASSOC:   # ADR-109 F2: one object, one track, also when its visible part jumped past the gate
+            for ci, cl in enumerate(clusters):
+                if ci in used_c:
+                    continue
+                cs = set(cl[3])
+                best = None
+                for ti, tr in enumerate(self.tracks):
+                    if ti in used_t or tr.last_t >= t:
+                        continue
+                    ov = len(cs.intersection(tr.cells))
+                    if ov >= OVERLAP_MIN_CELLS and (best is None or ov > best[0]):
+                        best = (ov, ti)
+                if best is not None:
+                    used_t.add(best[1])
+                    used_c.add(ci)
+                    if MOTION_EVIDENCE:
+                        self._evidence(self.tracks[best[1]], t, pcells[ci])
+                    if v1:
+                        self._v1_evidence(self.tracks[best[1]], v1cells[ci])
+                    self._reanchor(self.tracks[best[1]], t, cl)
         for ci, cl in enumerate(clusters):
             if ci not in used_c:
-                self.tracks.append(Track(self._next_id, cl[0], cl[1], radius=cl[2], last_t=t, cells=list(cl[3])))
+                tr = Track(self._next_id, cl[0], cl[1], radius=cl[2], last_t=t, cells=list(cl[3]))
+                if MOTION_EVIDENCE:
+                    tr.pcell_hist.append((t, pcells[ci]))
+                if v1:   # ADR-115: a new track starts without motion shown; its first scan counts toward step 5
+                    self._v1_evidence(tr, v1cells[ci])
+                self.tracks.append(tr)
                 self._next_id += 1
         self.tracks = [tr for tr in self.tracks if t - tr.last_t <= LOST_AFTER_S]
+
+    def _v1_evidence(self, tr: Track, own: set) -> None:
+        """ADR-115 V1, section 4, steps 4 and 5: this scan is evidence for the track when its own points lie in at least
+        V1_EVID_CELLS different cells confirmed free before this scan; motion is shown after evidence in V1_EVID_MIN of
+        its last V1_EVID_SCANS scans, and kept for as long as the track lives (a track lost for more than LOST_AFTER_S
+        is dropped; the object then starts again as a new track, without it)."""
+        n = sum(1 for c in own if self.v1.is_confirmed(c))
+        tr.v1_evid.append(n >= V1_EVID_CELLS)
+        if not tr.v1_shown and sum(tr.v1_evid) >= V1_EVID_MIN:
+            tr.v1_shown = True
+
+    @staticmethod
+    def _reanchor(tr: Track, t: float, cluster: Tuple[float, float, float, List[Cell]]) -> None:
+        """ADR-109 F2: the track takes the cluster's centre as it is; the jump is the visible part changing, not speed
+        (the velocity and the start-of-walk history are kept as they were, the history restarting here)."""
+        cx, cy, r, cells = cluster
+        tr.x, tr.y = cx, cy
+        tr.radius = 0.7 * tr.radius + 0.3 * r
+        tr.hits += 1
+        tr.last_t = t
+        tr.cells = list(cells)
+        tr.raw.clear()
+        tr.raw.append((t, cx, cy))
+        tr.start_walk = False
+
+    def _evidence(self, tr: Track, t: float, pcells: set) -> None:
+        """ADR-109 F3: free-space evidence that the track moves, from this scan and the last EVID_WINDOW_S of scans.
+        Vacated: a cell its points covered in the window, not now, seen free now. Entered: a cell its points cover now,
+        seen free in an earlier scan of the window. Free: seen_free (a real return beyond, or none on two scans)."""
+        old = set()
+        for tt, cs in tr.pcell_hist:
+            if t - tt <= EVID_WINDOW_S + 1e-6:
+                old |= cs
+        old -= pcells
+        n = 0
+        sc = list(self.scans)
+        if sc and len(pcells) >= EVID_MIN_POINTS:
+            now, prev = sc[-1], (sc[-2] if len(sc) > 1 else None)
+            for c in old:
+                if seen_free(self.centre(c), now, prev):
+                    n += 1
+            pairs = [(sc[k], sc[k - 1] if k else None) for k in range(len(sc)) if sc[k][0] < t - 1e-6]
+            for c in pcells:
+                xy = self.centre(c)
+                if any(seen_free(xy, a, b) for a, b in pairs):
+                    n += 1
+        if n >= EVID_MIN_CELLS:
+            tr.evid.append(t)
+        while tr.evid and t - tr.evid[0] > max(EVID_HOLD_S, EVID_SCANS * 0.2) + 1e-6:
+            tr.evid.popleft()
+        if tr.evidenced:
+            tr.evidenced = any(t - e <= EVID_HOLD_S + 1e-6 for e in tr.evid)
+        else:
+            tr.evidenced = (EVID_STRONG_CELLS is not None and n >= EVID_STRONG_CELLS) or \
+                sum(1 for e in tr.evid if t - e <= (EVID_SCANS - 1) * 0.2 + 0.05) >= EVID_MIN_SCANS
+        tr.pcell_hist.append((t, pcells))
+        while tr.pcell_hist and t - tr.pcell_hist[0][0] > EVID_WINDOW_S + 1e-6:
+            tr.pcell_hist.popleft()
 
     @staticmethod
     def _correct(tr: Track, t: float, cluster: Tuple[float, float, float, List[Cell]]) -> None:
@@ -433,6 +763,10 @@ class WorldModel:
         self.passing = {}
         self._blocker_cleared = False
         self.last_t = None
+        self.scans.clear()
+        self.v1 = None
+        self.v1_memory = {}
+        self.deleted = {}
 
     # -- what the planner uses
     def moving_tracks(self) -> List[Track]:

@@ -230,6 +230,55 @@ def path_blocked_ahead(
     return False
 
 
+def path_ahead_of(corners: Sequence[Point], robot_xy: Point) -> List[Point]:
+    """The part of the path from the robot's projection onto it to the end (as path_blocked_ahead)."""
+    if not corners:
+        return []
+    if len(corners) == 1:
+        return [tuple(robot_xy), tuple(corners[0])]
+    rx, ry = robot_xy
+    best = (math.inf, 0, tuple(corners[0]))
+    for k in range(len(corners) - 1):
+        (ax, ay), (bx, by) = corners[k], corners[k + 1]
+        dx, dy = bx - ax, by - ay
+        seg2 = dx * dx + dy * dy
+        t = 0.0 if seg2 < 1e-12 else max(0.0, min(1.0, ((rx - ax) * dx + (ry - ay) * dy) / seg2))
+        q = (ax + t * dx, ay + t * dy)
+        d = math.hypot(rx - q[0], ry - q[1])
+        if d < best[0]:
+            best = (d, k, q)
+    return [best[2]] + [tuple(c) for c in corners[best[1] + 1:]]
+
+
+def path_crossing_arc(corners: Sequence[Point], points: Sequence[Point], radius: float, skip_m: float = 0.4,
+                      step: float = 0.05) -> Optional[float]:
+    """ADR-109 F5: the arc length, from the path's first point, of the first place where the path comes closer than
+    radius to an obstacle point; the first skip_m are not judged (there the robot stands beside what it sees, and the
+    planner snaps its start out of it). None when the path is clear."""
+    if not corners or len(corners) < 2 or not points:
+        return None
+    xs = [c[0] for c in corners]
+    ys = [c[1] for c in corners]
+    lo_x, hi_x, lo_y, hi_y = min(xs) - radius, max(xs) + radius, min(ys) - radius, max(ys) + radius
+    near = [(px, py) for px, py in points if lo_x <= px <= hi_x and lo_y <= py <= hi_y]
+    if not near:
+        return None
+    arc = 0.0
+    for (ax, ay), (bx, by) in zip(corners, corners[1:]):
+        seg = math.hypot(bx - ax, by - ay)
+        n = max(1, int(math.ceil(seg / step)))
+        for k in range(n + 1):
+            s = arc + seg * k / n
+            if s < skip_m:
+                continue
+            qx, qy = ax + (bx - ax) * k / n, ay + (by - ay) * k / n
+            for px, py in near:
+                if abs(px - qx) < radius and abs(py - qy) < radius and math.hypot(px - qx, py - qy) < radius:
+                    return s
+        arc += seg
+    return None
+
+
 def radius_ladder(nominal: float) -> List[float]:
     """The lethal radii to try, widest first: the nominal one, 0.30 m, never below 0.28 m (the Waffle Pi reaches 0.257 m
     from its axis centre, ADR-015). The 0.40 m rung of ADR-027 is gone: the cost gradient (ADR-031) now makes the path
@@ -287,6 +336,20 @@ def smoothing_grid(grid: Grid, cells: Sequence[int]) -> Grid:
                 near.add(c + o)
         data = bytes(100 if (d or c > limit or (s and k not in near)) else 0
                      for k, (d, c, s) in enumerate(zip(grid.data, cost, soft)))
+    # ADR-110 C3 (off by default: the view carries static_near only when SMOOTH_STATIC_GUARD is on): near a static
+    # obstacle a shortcut stays within SMOOTH_SOFT_SLACK_M of where the search itself went near one, as ADR-042 does
+    # for a person's area. The cost limit above still applies.
+    static_near = getattr(grid, "static_near", None)
+    if static_near is not None:
+        w = grid.width
+        k = max(1, int(round(SMOOTH_SOFT_SLACK_M / grid.res)))
+        offsets = [dj * w + di for dj in range(-k, k + 1) for di in range(-k, k + 1) if di * di + dj * dj <= k * k]
+        allowed = set()
+        for c in cells:
+            if static_near[c]:
+                for o in offsets:
+                    allowed.add(c + o)
+        data = bytes(100 if (d or (s and i not in allowed)) else 0 for i, (d, s) in enumerate(zip(data, static_near)))
     return Grid(data, grid.width, grid.height, grid.res, grid.ox, grid.oy)
 
 
@@ -315,11 +378,34 @@ SMOOTH_SOFT_SLACK_M = 0.20   # in a person's soft area, shortcuts stay this clos
 # layer; the ring costs add up towards the person.
 SOFT_LAYERS = (("predicted", 0.35, 8), ("predicted", 0.50, 6), ("predicted", PREDICTION_RADIUS_M, 4),
                ("predicted", 0.80, 2))
+# ADR-110 step 2 (development candidates, not adopted; both off): keeping the test plan's 0.15 m from a static obstacle
+# (the map: racks, walls and a box drawn in it; never people or other lidar cells). "Near" is within STATIC_NEAR_M of a
+# static cell, the planner's own distance (cell centre to the obstacle cell's edge, as inflate()).
+STATIC_NEAR_M = 0.407        # the robot's 0.257 m reach (ADR-015) + 0.15 m
+STATIC_GRADIENT_X = 1        # C2: the static map's GRADIENT cost of a near cell is multiplied by this (1: off; 2 and 3 tried)
+SMOOTH_STATIC_GUARD = False  # C3: taut() may enter a near cell only within SMOOTH_SOFT_SLACK_M of a near searched cell
+
+
+# Dropped-cell soft cost (development candidate, reviewer approval 2026-12-24; off by default, not adopted): cells the
+# track rules have just removed from the obstacle memory (dropped_cost.DroppedCells) get the standing person's rings
+# above, each cost times DROPPED_K, as their own layer "dropped". Soft only: never lethal, the robot may cross them.
+DROPPED_SOFT = False
+DROPPED_K = 1
+# Dither guard (development candidate, reviewer approval 2026-12-25; off by default, not adopted): None, "B1", "B2" or
+# "B3" (dither_guard.MODES). B1 and B3 need DROPPED_SOFT on: the dropped layer is then laid only while the guard is on.
+DITHER_GUARD = None
+
+
+def soft_spec() -> Tuple[Tuple[str, float, int], ...]:
+    """The soft layers in force: SOFT_LAYERS, plus the "dropped" rings when DROPPED_SOFT is on."""
+    if not DROPPED_SOFT:
+        return SOFT_LAYERS
+    return SOFT_LAYERS + tuple(("dropped", r, w * DROPPED_K) for _n, r, w in SOFT_LAYERS)
 
 
 def soft_layers(predicted: Any) -> Dict[str, FrozenSet[Tuple[int, int]]]:
     """{layer: cells} from either such a dict or a plain iterable of cells (the 'predicted' layer, as before)."""
-    names = {name for name, _r, _c in SOFT_LAYERS}
+    names = {name for name, _r, _c in soft_spec()}
     if isinstance(predicted, dict):
         return {name: frozenset(predicted.get(name, ())) for name in names}
     return {name: frozenset(predicted if name == "predicted" else ()) for name in names}
@@ -336,8 +422,11 @@ class CostView:
         self.view = self.lethal.view
         self.gradient = [(IncrementalInflation(maps.get(round(radius + dr, 3)), radius + dr), w) for dr, w in GRADIENT]
         g = maps.grid
-        self.soft = [(name, IncrementalInflation(Grid(bytes(g.width * g.height), g.width, g.height, g.res, g.ox, g.oy), r),
-                      w) for name, r, w in SOFT_LAYERS]
+        self._grid = g
+        # the "dropped" rings (DROPPED_SOFT) are built when their layer first holds a cell: the same costs, without a
+        # full-grid inflation per empty ring at every new view (the dither guard keeps the layer empty while inactive)
+        self.soft = [(name, None if name == "dropped" else self._empty_inflation(r), w, r)
+                     for name, r, w in soft_spec()]
         n = g.width * g.height
         cost = [0] * n
         for inc, w in self.gradient:
@@ -345,10 +434,29 @@ class CostView:
             for idx, b in enumerate(inc.blocked):
                 if b:
                     cost[idx] += add
+        # ADR-110 C2 / C3 (off by default): which cells are near a static cell, and C2's extra static cost there
+        self.static_near = None    # type: Optional[bytes]
+        self.static_extra = None   # type: Optional[List[int]]
+        if STATIC_GRADIENT_X != 1 or SMOOTH_STATIC_GUARD:
+            self.static_near = bytes(1 if v else 0 for v in maps.get(STATIC_NEAR_M).data)
+        if STATIC_GRADIENT_X != 1:
+            tiers = [(maps.get(round(radius + dr, 3)).data, w) for dr, w in GRADIENT]
+            near = self.static_near
+            extra = [0] * n
+            for idx in range(n):
+                if near[idx]:
+                    extra[idx] = (STATIC_GRADIENT_X - 1) * sum(w for d, w in tiers if d[idx]) * COST_UNIT
+                    cost[idx] += extra[idx]
+            self.static_extra = extra
+        object.__setattr__(self.view, "static_near", self.static_near if SMOOTH_STATIC_GUARD else None)
         self.cost = cost
         object.__setattr__(self.view, "cost", cost)
         self.softmask = [False] * n                      # cells with a people cost (smoothing_grid, ADR-042)
         object.__setattr__(self.view, "soft", self.softmask)
+
+    def _empty_inflation(self, r: float) -> IncrementalInflation:
+        g = self._grid
+        return IncrementalInflation(Grid(bytes(g.width * g.height), g.width, g.height, g.res, g.ox, g.oy), r)
 
     def sync(self, cells: FrozenSet[Tuple[int, int]], predicted: Any = frozenset()) -> List[int]:
         """Make the obstacles `cells` and the soft people layers `predicted` (soft_layers); return every cell whose
@@ -358,14 +466,22 @@ class CostView:
         candidates = set()
         for inc, _w in self.gradient:
             candidates.update(inc.sync(cells))
-        for name, inc, _w in self.soft:
+        for i, (name, inc, w, r) in enumerate(self.soft):
+            if inc is None:
+                if not layers[name]:
+                    continue
+                inc = self._empty_inflation(r)
+                self.soft[i] = (name, inc, w, r)
             candidates.update(inc.sync(layers[name]))
-        cost, grads, soft, mask = self.cost, self.gradient, self.soft, self.softmask
+        cost, grads, mask, extra = self.cost, self.gradient, self.softmask, self.static_extra
+        soft = [(name, inc, w) for name, inc, w, _r in self.soft if inc is not None]
         for idx in candidates:
             people = sum(w for _n, inc, w in soft if inc.blocked[idx])
             mask[idx] = people > 0
             c = sum(w for inc, w in grads if inc.blocked[idx]) + people
             c *= COST_UNIT
+            if extra is not None:
+                c += extra[idx]
             if c != cost[idx]:
                 cost[idx] = c
                 changed.add(idx)

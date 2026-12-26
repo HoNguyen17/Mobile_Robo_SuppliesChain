@@ -49,12 +49,14 @@
   <arg name="people_net" default="" doc="With interaction:=manoeuvre, a trained people network (ADR-046)"/>
   <arg name="manoeuvre_weights" default="" doc="With interaction:=manoeuvre, a weight table (ADR-061); empty: the hand table"/>
   <arg name="manoeuvre_commit" default="" doc="With interaction:=manoeuvre, the commitment parts (ADR-064); empty: none"/>
+  <arg name="dither_guard" default="" doc="Development candidate, not adopted: the dither guard, B3 for the selected variant (also B1, B2; B3F: B3 with the seen-through escape, in development); empty: off"/>
   <include if="$(arg nav)" file="$(find turtlebot_control)/launch/navigation.launch">
     <arg name="interaction" value="$(arg interaction)"/>
     <arg name="start_brake" value="$(arg start_brake)"/>
     <arg name="people_net" value="$(arg people_net)"/>
     <arg name="manoeuvre_weights" value="$(arg manoeuvre_weights)"/>
     <arg name="manoeuvre_commit" value="$(arg manoeuvre_commit)"/>
+    <arg name="dither_guard" value="$(arg dither_guard)"/>
   </include>
   <include if="$(arg mission)" file="$(find warehouse_mission)/launch/mission.launch"/>
 

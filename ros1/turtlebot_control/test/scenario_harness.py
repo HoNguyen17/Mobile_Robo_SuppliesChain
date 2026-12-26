@@ -14,7 +14,7 @@ reaction lead, turn reversals, spin, stops, detour, passing side, speed near peo
 the robot model is test_closed_loop.WafflePi, the map is the offline approximation of Warehouse.unity, and only A* is
 driven (both planners return the same path, ADR-027/031).
 """
-import json, math, sys, time
+import collections, copy, json, math, sys, time
 import os
 R = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')) + '/'
 sys.path.insert(0, R + 'turtlebot_control/scripts')
@@ -37,6 +37,8 @@ import shared_people as shp
 import escape_moves as em
 import warning_beacon as wb
 import pre_turn as pt  # turning while waiting (development, not adopted)
+import dropped_cost as dc  # dropped-cell soft cost (development candidate, off by default)
+import dither_guard as dg  # dither guard (development candidate, off by default)
 from test_closed_loop import WafflePi, PHYSICS_DT
 FAST_PASS_MPS = 0.20   # output only (worker_gap_fast): the robot's real speed counted as driving fast past a person
 from warehouse_eval import scenario_spec as spec
@@ -55,6 +57,26 @@ class Site:
         self.maps = InflatedMaps(self.grid)
         self.route = list(route) if route else None
         self._rings = None
+
+    def with_boxes(self, polys):
+        """ADR-107: this site with static boxes (polygons in ROS metres) added to its cells: the true world. The route
+        is shared; the cells a box covers (centre inside the polygon) are returned too, as `box_cells`."""
+        new = copy.copy(self)
+        new.data = list(self.data)
+        new.box_cells = set()
+        for poly in polys:
+            xs, ys = [p[0] for p in poly], [p[1] for p in poly]
+            i0, i1 = int((min(xs) - self.ox) / self.res), int((max(xs) - self.ox) / self.res)
+            j0, j1 = int((min(ys) - self.oy) / self.res), int((max(ys) - self.oy) / self.res)
+            for j in range(max(0, j0), min(self.h, j1 + 1)):
+                for i in range(max(0, i0), min(self.w, i1 + 1)):
+                    if in_poly(self.ox + (i + 0.5) * self.res, self.oy + (j + 0.5) * self.res, poly):
+                        new.data[j * self.w + i] = 100
+                        new.box_cells.add((i, j))
+        new.grid = Grid(new.data, self.w, self.h, self.res, self.ox, self.oy)
+        new.maps = InflatedMaps(new.grid)
+        new._rings = None
+        return new
 
     def free(self, x, y, r=0.0):
         g = self.maps.get(r) if r > 0.0 else self.grid
@@ -99,10 +121,139 @@ TRACE = '--trace' in sys.argv
 # Closer to Unity (ADR-042): a plan is used only after it is computed (live A* replans take 0.1-0.45 s, D* Lite up to
 # 0.8 s), and the follower sees the pose a little late (30 Hz over ROS-TCP)
 PLAN_LATENCY_S = 0.25
+F5_RADIUS_M = 0.28        # ADR-109 F5: a path crosses a known cell closer than the narrowest rung (radius_ladder)
+F5_STOP_MARGIN_M = 0.10   # ADR-109 F5: stop this far short of the crossing, beyond the stopping distance
+CTRL_DT_F5 = 0.05         # the control period (next_ctrl), for the time F5 holds the robot
+
 POSE_DELAY_S = 0.05
 ACTUATION = (0.05, 0.20, 0.15)   # ADR-092: Unity's measured response: command delay, speed lag, turning lag (s)
 HOLD_BRAKE = False   # ADR-093 (proposed): Unity's holding brake in the robot model; off until judged
 TURN_SLIP = 0.88     # ADR-096 (proposed): the robot model's turning slip (ADR-010); 0.88 until judged
+
+
+def ahead_point(ahead, s):
+    """The point at arc length s along the polyline ahead (its end when s is past it)."""
+    acc = 0.0
+    for (ax, ay), (bx, by) in zip(ahead, ahead[1:]):
+        seg = math.hypot(bx - ax, by - ay)
+        if acc + seg >= s and seg > 1e-9:
+            f = (s - acc) / seg
+            return (ax + (bx - ax) * f, ay + (by - ay) * f)
+        acc += seg
+    return tuple(ahead[-1])
+
+
+
+def in_poly(x, y, poly):
+    """ADR-107: is the point inside the polygon (even-odd rule)?"""
+    inside, n = False, len(poly)
+    for k in range(n):
+        (ax, ay), (bx, by) = poly[k], poly[(k + 1) % n]
+        if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (by - ay):
+            inside = not inside
+    return inside
+
+
+def poly_dist(x, y, poly):
+    """ADR-107: distance from the point to the polygon (0 inside)."""
+    if in_poly(x, y, poly):
+        return 0.0
+    best, n = math.inf, len(poly)
+    for k in range(n):
+        (ax, ay), (bx, by) = poly[k], poly[(k + 1) % n]
+        dx, dy = bx - ax, by - ay
+        q = max(0.0, min(1.0, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy))) if dx or dy else 0.0
+        best = min(best, math.hypot(ax + q * dx - x, ay + q * dy - y))
+    return best
+
+
+# ADR-112: model-based footprint clearance. The rectangle (robot frame, x forward from the wheel axis) encloses every
+# collider of the Waffle Pi in Warehouse.unity (base box, wheels, casters, lidar, camera) and its visual base mesh; it
+# is grown by 0.01 m on every side so its farthest corner (0.2635 m) covers ADR-015's 0.257 m reach. Measurement only:
+# the planner, the follower and the box contacts keep the 0.257 m disc.
+BODY_RECT = (-0.197, 0.0855, -0.153, 0.153)
+BODY_GROW_M = 0.01
+BODY_REACH_M = math.hypot(BODY_RECT[0] - BODY_GROW_M, BODY_RECT[3] + BODY_GROW_M)
+
+
+def body_outline(x, y, yaw, grow=BODY_GROW_M):
+    """ADR-112: the corners of the robot's footprint at pose (x, y, yaw)."""
+    x0, x1, y0, y1 = BODY_RECT[0] - grow, BODY_RECT[1] + grow, BODY_RECT[2] - grow, BODY_RECT[3] + grow
+    c, s = math.cos(yaw), math.sin(yaw)
+    return [(x + c * a - s * b, y + s * a + c * b) for a, b in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+
+
+def _seg_point(px, py, ax, ay, bx, by):
+    dx, dy = bx - ax, by - ay
+    q = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy))) if dx or dy else 0.0
+    return math.hypot(ax + q * dx - px, ay + q * dy - py)
+
+
+def _segs_cross(a, b, c, d):
+    def side(o, p, q):
+        return (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    return ((side(c, d, a) > 0) != (side(c, d, b) > 0)) and ((side(a, b, c) > 0) != (side(a, b, d) > 0))
+
+
+def poly_poly_dist(p, q):
+    """ADR-112: distance between two polygons (0 when they touch or overlap)."""
+    if any(in_poly(x, y, q) for x, y in p) or any(in_poly(x, y, p) for x, y in q):
+        return 0.0
+    best = math.inf
+    for i in range(len(p)):
+        a, b = p[i], p[(i + 1) % len(p)]
+        for j in range(len(q)):
+            c, d = q[j], q[(j + 1) % len(q)]
+            if _segs_cross(a, b, c, d):
+                return 0.0
+            best = min(best, _seg_point(a[0], a[1], c[0], c[1], d[0], d[1]),
+                       _seg_point(b[0], b[1], c[0], c[1], d[0], d[1]),
+                       _seg_point(c[0], c[1], a[0], a[1], b[0], b[1]),
+                       _seg_point(d[0], d[1], a[0], a[1], b[0], b[1]))
+    return best
+
+
+def body_gap(x, y, yaw, poly, grow=BODY_GROW_M):
+    """ADR-112: clearance from the robot's footprint at (x, y, yaw) to a polygon."""
+    return poly_poly_dist(body_outline(x, y, yaw, grow), poly)
+
+
+def box_poly(cx, cy, yaw, length, width):
+    """ADR-107: the corners of a length x width box centred at (cx, cy), its length along yaw."""
+    c, s, hl, hw = math.cos(yaw), math.sin(yaw), length / 2.0, width / 2.0
+    return [(cx + c * a - s * b, cy + s * a + c * b) for a, b in ((hl, hw), (-hl, hw), (-hl, -hw), (hl, -hw))]
+
+
+SOFT_SCAN_S = 0.2     # one scan (5 Hz): what one scan of a soft cell counts for in the cell-seconds below
+STUCK_S, STUCK_M = 3.0, 0.10   # output only: a scan counts as stuck when the robot moved < STUCK_M in STUCK_S
+SOFT_GHOST_NEAR_M = 0.10   # as ADR-109's ghosts: free by truth and more than this from the map, a box and every walker
+
+
+def _soft_measure(st, dropped, world, site, truth, spots, radii):
+    """Measurement only (dropped-cell soft cost): per scan, the soft cells' cell-seconds in all, on cells free by
+    truth (ghosts, by the kind of removal that put them in) and on box cells (grown by one cell, by kind)."""
+    cells = dropped.kind
+    st["max_cells"] = max(st["max_cells"], len(cells))
+    if not cells:
+        return
+    st["cell_s"] += SOFT_SCAN_S * len(cells)
+    near = st.get("_box_near")
+    if near is None or near[0] is not truth:
+        grown = set()
+        for (i, j) in getattr(truth, "box_cells", ()):
+            grown.update((i + di, j + dj) for di in (-1, 0, 1) for dj in (-1, 0, 1))
+        near = st["_box_near"] = (truth, grown)
+    for c, k in cells.items():
+        if c in near[1]:
+            st["box_cell_s"][k] += SOFT_SCAN_S
+            continue
+        x, y = world.centre(c)
+        if not truth.free(x, y, SOFT_GHOST_NEAR_M):
+            continue
+        if any(p is not None and math.hypot(x - p[0], y - p[1]) <= r + SOFT_GHOST_NEAR_M for p, r in zip(spots, radii)):
+            continue
+        st["ghost_cell_s"] += SOFT_SCAN_S
+        st["ghost_by_kind"][k] += SOFT_SCAN_S
 
 
 def raycast(lx, ly, a, workers, site=None):
@@ -270,7 +421,9 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
         weights=None, predictor=None, chooser=None, gate_predictor=None, shared_people=False, oracle_standing=False,
         standing_only=False, warning=None, tracker_noise=0.0, commit=(), diagnostic=None, max_lin=0.26, reach=False,
         reach_v_p=None, reach_kinds=("occlusion", "standing"), brake=False, release=False, pre_turn=False, early_stand=None,
-        worker_stuck_s=None, actuation=None, hold_brake=None, turn_slip=None):
+        worker_stuck_s=None, actuation=None, hold_brake=None, turn_slip=None, boxes=None, boxes_mapped=False,
+        handover_check=False, probe=None, lidar_noise=None, box_remove_s=None, scan_probe=None,
+        dropout_inf=False, world_factory=None, pre_update=None):
     """One leg. actuation (ADR-092): (command delay, speed lag, turning lag) of the robot model in seconds; None: Unity's
     measured ACTUATION; (0, 0, 0): the robot model before ADR-092 (a command acts at once). hold_brake (ADR-093): the robot
     model's holding brake; None: HOLD_BRAKE. turn_slip (ADR-096): the robot model's turning slip; None: TURN_SLIP. site: the map and route (ADR-043; the real warehouse when None, then `maps` is its InflatedMaps). A
@@ -314,16 +467,50 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
     False: the robot as before. release: ADR-069, the brake's release rule (only with brake).
     worker_stuck_s: ADR-090, a declared worker-model variant: reacting workers walk round the robot after being held
     up this long instead of worker_model.STUCK_S (None: the default yardstick). Never pooled with default runs.
+    "spread" (ADR-105): each reacting worker's own patience, worker_model.seeded_patience(seed, its index).
     pre_turn: development of option 1 of reports/Detouring round a standing person.md (not adopted), turning while waiting for a person who stopped in the path (pre_turn.py): the planner previews
     the detour once they have stood pre_turn.PRE_STOOD_S and the held robot turns slowly towards it. False: as before.
     early_stand: development of option 2 of reports/Best detour round a standing person.md (not adopted), going round
     sooner a person who stays (world_model early stand): 'all' for everyone, 'guard' except people who may be yielding
-    to the robot. None: as before."""
+    to the robot. None: as before.
+    probe: ADR-110 step 1, a diagnostic recorder (never a robot ability): called every physics step after the box
+    clearance as probe(t, robot, base, path), base the planner's path being followed and path the one given to the
+    follower. It must not change anything; None: as before.
+    lidar_noise: ADR-109 step 3's sensor stress, (sigma_m, dropout_p): each beam returns nothing with probability
+    dropout_p, otherwise a real return gets Gaussian noise of sigma_m (clamped to [0, RMAX]; RMAX is no return), drawn
+    per beam and scan from the seed. None: an ideal lidar, as before.
+    box_remove_s: ADR-109 step 3's S-18: the boxes are taken away this many seconds after the robot first remembers one
+    (box_known_t). Afterwards the lidar no longer sees them and the box clearance and contacts stop; reported:
+    box_removed_t, box_cleared_t (the first scan with no cell of the removed boxes among the obstacle cells) and
+    box_freed_way (the robot's centre passed over a removed box's outline). Only with unmapped boxes. None: as before.
+    scan_probe: ADR-113, a ground-truth recorder (never a robot ability): called once per scan right after the world
+    model's update as scan_probe(t, lidar_xy, yaw, true_ranges, ranges, cells, kept, spots, radii, seen_as, live_boxes,
+    world): true_ranges before any sensor noise, ranges as the world model got them, spots the workers' true centres by
+    index (None before they appear). It must not change anything or draw a random number; None: as before.
+    dropout_inf: ADR-113 amendment 4, with lidar_noise only: a dropout, or a return the noise puts at or beyond RMAX,
+    reads +inf (no return, as REP 117 and Unity's LaserScanner) instead of exactly RMAX, which scan_hits kept as a
+    point 3.5 m out (a phantom). The same random draws either way. False: as before (ADR-109's record).
+    world_factory, pre_update: ADR-113 Phase 2, the oracle classification arm only (a diagnostic, never a robot
+    ability): world_factory builds the robot's world model instead of world_model.WorldModel (same arguments);
+    pre_update is called once per scan right before the world model's update, with scan_probe's arguments, so that the
+    oracle's ground-truth labels are set for that scan. None: as before."""
+    if box_remove_s is not None and (not boxes or boxes_mapped):
+        raise ValueError("box_remove_s needs unmapped boxes")
     if diagnostic not in (None, 'oracle_stop', 'true_tracks', 'onset_stop'):
         raise ValueError("unknown diagnostic %r" % (diagnostic,))
     site = site or REAL
     GRID, ROUTE, maps = site.grid, site.route, (maps if site is REAL and maps is not None else site.maps)
     START, GOAL = ROUTE[0], ROUTE[-1]
+    truth = site                       # ADR-107: the world the lidar sees and the robot can touch
+    if boxes:
+        truth = site.with_boxes(boxes)
+        if boxes_mapped:               # the control arm: the boxes are in the robot's map from the start
+            GRID, maps = truth.grid, truth.maps
+    box_gap, box_contacts, box_in, box_speed = math.inf, 0, False, []
+    box_gap_body = math.inf            # ADR-112: model-based footprint clearance (measurement only)
+    box_seen, box_known_t, box_replan_t = None, None, None
+    live_boxes = list(boxes or [])     # ADR-109 S-18: the boxes still in the world
+    box_removed_t, box_cleared_t, box_freed_way, removed_cells = None, None, False, None
     RES, OX, OY, W, H = site.res, site.ox, site.oy, site.w, site.h
     ws = workers if workers is not None else [spec.resolve_worker(cfg, w) for w in cfg['scenarios'][scenario]['workers']]
     delays = [spec.worker_start_delay_s(w, seed, i) for i, w in enumerate(ws)]
@@ -331,11 +518,15 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
     # when the robot sets it off (scenario_spec.triggered); started_at holds the time it started
     triggers = [spec.stands_until_triggered(w) for w in ws]
     started_at = {}
-    sims = [wsim.WorkerSim(w, w.get('reaction'), stuck_s=worker_stuck_s) for w in ws]
+    if worker_stuck_s == "spread":   # ADR-105: each worker's own patience, drawn from (seed, its index)
+        sims = [wsim.WorkerSim(w, w.get('reaction'), stuck_s=wsim.seeded_patience(seed, i)) for i, w in enumerate(ws)]
+    else:
+        sims = [wsim.WorkerSim(w, w.get('reaction'), stuck_s=worker_stuck_s) for w in ws]
     warn = (wb.Warning(warning[0], warning[1], seed, len(ws), wsim.random_reaction,
                        warning[2] if len(warning) > 2 else "full") if warning is not None else None)
     radii = [w['radius_m'] for w in ws]
     first_seen, contact_log = {}, []   # worker index -> (t, robot x, y) at first sight; (t, worker index) per contact
+    first_exists = {}                  # output only: worker index -> (t, lidar distance, plain view) at its first scan
     contact_speed = []                 # per contact: the robot's real speed and its speed towards the worker (harm)
     gate, obs_free, gate_choices = [], [], []   # ADR-089: the side gate's cells, the grid without it, its choices
 
@@ -346,8 +537,21 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
         return _free_line(a, b, 0.0, site=site)
 
     core = pc.make_core(maps, kind)
-    world = wm.WorldModel(RES, OX, OY, W, H, early=early_stand is not None, guard=early_stand == 'guard')
+    world = (world_factory or wm.WorldModel)(RES, OX, OY, W, H, early=early_stand is not None,
+                                             guard=early_stand == 'guard')
     world.keep_still = ls.BESIDE_STILL   # ADR-100
+    dropped = None                       # dropped-cell soft cost (development candidate, off by default), as planner_node
+    soft_stats = None
+    if pc.DROPPED_SOFT:
+        world.record_deletions = True
+        dropped = dc.DroppedCells(world.memory_s)
+        soft_stats = {"cell_s": 0.0, "ghost_cell_s": 0.0, "box_cell_s": {k: 0.0 for k in dc.KINDS},
+                      "ghost_by_kind": {k: 0.0 for k in dc.KINDS}, "max_cells": 0}
+    guard = dg.DitherGuard(pc.DITHER_GUARD)   # observes in every run; acts only in B1, B2, B3 (off by default)
+    if guard.gates_soft and not pc.DROPPED_SOFT:
+        raise ValueError("dither guard %s needs DROPPED_SOFT" % guard.mode)
+    stuck = {"s": 0.0, "hist": collections.deque()}   # output only: scans with < STUCK_M moved over STUCK_S
+    hard_n, hard_prev = 0, False         # onsets of the speed layer's hard flag (measurement only)
     people_net = ppred.Predictor(ppred.load_net(predictor)) if (predictor and interaction == 'manoeuvre') else None
     predicted = {}                     # track id -> its dict with futures, from the last scan (ADR-046)
     sharing = shp.SharedPeople(seed) if (shared_people and interaction == 'manoeuvre') else None
@@ -363,6 +567,7 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
     pre_plan = pt.Planner()            # pre-turn (development, not adopted): the planner's side (still clock, side kept, heading)
     yaw0 = math.atan2(ROUTE[1][1] - START[1], ROUTE[1][0] - START[0])
     act = ACTUATION if actuation is None else actuation
+    lag_s = act[0] + act[1]   # ADR-109 F5: command delay + speed lag (act is reused below for recovery actions)
     robot = WafflePi(START[0], START[1], yaw0, delay=act[0], tau_lin=act[1], tau_ang=act[2],   # ADR-092
                      hold=HOLD_BRAKE if hold_brake is None else hold_brake,                             # ADR-093
                      slip_ang=TURN_SLIP if turn_slip is None else turn_slip)                            # ADR-096
@@ -373,6 +578,9 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
     driven, switches, pending, new_person = 0.0, 0, None, False
     force_blocked, last_req = False, -1e9   # the follower's /nav/replan requests (ADR-032/034), as path_follower   # pending: (time it is ready, path) of a plan still being computed
     last_xy = (robot.x, robot.y)
+    # ADR-109 F5 (development, off by default): a plan is checked against the memory when it is handed over
+    f5 = dict(rejects=0, stops=0, stop_s=0.0, latency=[], loops=0, stop_gap=[], run=0, since=None, wall=None,
+              holding=False)
     prev_spots = []                    # ADR-066 'true_tracks': the workers at the previous control step, for their velocity
     reach_lim = (rl.ReachLimit(reach_v_p if reach_v_p is not None else rl.V_P, reach_kinds)   # ADR-067
                  if reach else None)
@@ -392,6 +600,7 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
     tracks_tr, state_tr = [], []       # diagnosis only (keep): tracks per scan, speed-layer state per control step
     commit_tr, decisions_tr = [], []   # ADR-064: the committed (kind, offset) at each scan with people; decision records
     noise_rng = random.Random(seed * 7907 + 13) if tracker_noise > 0 else None
+    lidar_rng = random.Random(seed * 7919 + 112) if lidar_noise is not None else None   # ADR-109 sensor stress
 
     def res(ok, why=None):
         d = dict(ok=ok, driven=driven, t=t, contacts=contacts, gap=min_gap, holds=holds, recs=recs, switches=switches,
@@ -414,6 +623,20 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
         d['worker_gaps'] = [round(worker_gaps[k], 3) if k in worker_gaps else None for k in range(len(ws))]
         d['worker_gap_approach'] = [round(worker_approach[k], 3) if k in worker_approach else None
                                     for k in range(len(ws))]
+        if handover_check:                 # ADR-109 F5
+            d.update(f5_rejects=f5['rejects'], f5_stops=f5['stops'], f5_stop_s=round(f5['stop_s'], 2),
+                     f5_latency=f5['latency'], f5_loops=f5['loops'], f5_stop_gap=f5['stop_gap'])
+        if boxes:                          # ADR-107
+            d.update(box_gap=round(box_gap, 3), box_gap_body=round(box_gap_body, 3),   # ADR-112: the bars' measure
+                     box_contacts=box_contacts, box_contact_speed=box_speed,
+                     box_seen_t=None if box_seen is None else round(box_seen[0], 2),
+                     box_seen_dist=None if box_seen is None else round(box_seen[1], 3),
+                     box_known_t=None if box_known_t is None else round(box_known_t, 2),
+                     box_replan_t=None if box_replan_t is None else round(box_replan_t, 2))
+            if box_remove_s is not None:   # ADR-109 S-18
+                d.update(box_removed_t=None if box_removed_t is None else round(box_removed_t, 2),
+                         box_cleared_t=None if box_cleared_t is None else round(box_cleared_t, 2),
+                         box_freed_way=box_freed_way)
         d['worker_gap_fast'] = [[round(worker_fast[k][0], 3), round(worker_fast[k][1], 3)] if k in worker_fast
                                 else None for k in range(len(ws))]   # output only: the gap while driving fast
         # ADR-067: how long the reach cap held the robot below its top speed, and its lowest value
@@ -421,6 +644,16 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
         d['reach_capped_s'] = round(0.2 * len(below), 2)
         d['reach_cap_min'] = min(below) if below else None
         d['reach_first_capped_t'] = next((t_ for t_, c, _s in reach_tr if c < 0.26 - 1e-6), None)
+        d['hard_stops'] = hard_n                 # onsets of the speed layer's hard flag (measurement only)
+        d['dither'] = dict(guard.record(), stuck_s=round(stuck['s'], 2))   # dither guard (output only in every arm)
+        # output only: per worker, its first scan, the lidar-to-centre distance then, and whether it was in plain view
+        # (in range with a free line, the first-sight test) in that very scan: ADR-024's rule, measured in this run
+        d['walker_spawn'] = [[k, round(v[0], 2), round(v[1], 3), bool(v[2])] for k, v in sorted(first_exists.items())]
+        if dropped is not None:            # dropped-cell soft cost (development candidate)
+            d['soft'] = dict({k: (round(v, 2) if isinstance(v, float) else
+                                  {kk: round(vv, 2) for kk, vv in v.items()} if isinstance(v, dict) else v)
+                              for k, v in soft_stats.items() if not k.startswith('_')},
+                             added=dict(dropped.added), left=dict(dropped.left))
         d['brake_holds'] = brake_lim.holds if brake_lim is not None else None   # ADR-068
         d['brake_held_s'] = round(brake_lim.held_s, 2) if brake_lim is not None else None
         d['brake_reasons'] = dict(brake_lim.reasons) if brake_lim is not None else None   # ADR-069 report
@@ -470,6 +703,26 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
     while t < limit_s:
         driven += math.hypot(robot.x - last_xy[0], robot.y - last_xy[1])
         last_xy = (robot.x, robot.y)
+        if pending is not None and t >= pending[0] and handover_check:   # ADR-109 F5
+            known = [world.centre(c) for c in world.obstacle_cells()]
+            if pc.path_crossing_arc(pending[1], known, F5_RADIUS_M) is not None:
+                pending = None                     # the new plan is not handed over; another is asked for at once
+                next_plan = t
+                f5['rejects'] += 1
+                f5['run'] += 1
+                if f5['run'] == 3:
+                    f5['loops'] += 1
+                if f5['since'] is None:
+                    f5['since'] = t
+                ahead = pc.path_ahead_of(path, (robot.x, robot.y)) if path else []
+                s_cross = pc.path_crossing_arc(ahead, known, F5_RADIUS_M)
+                f5['wall'] = None if s_cross is None else ahead_point(ahead, s_cross)
+            else:
+                f5['run'] = 0
+                if f5['since'] is not None:
+                    f5['latency'].append(round(t - f5['since'], 2))
+                    f5['since'] = None
+                f5['wall'] = None
         if pending is not None and t >= pending[0]:
             base, pending = pending[1], None
             if interaction != 'manoeuvre':   # ADR-089: the new base begins at the robot; the shift is re-laid there
@@ -477,6 +730,8 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
             path = lane.apply(base, free)
             tracker.set_path(path)
             switches += 1
+            if box_known_t is not None and box_replan_t is None:
+                box_replan_t = t               # ADR-107: the first new plan followed after the box was known
         if departed_t is None and math.hypot(robot.x - START[0], robot.y - START[1]) > 0.3:
             departed_t = t
         wt = (t - departed_t) if departed_t is not None else -1.0
@@ -517,6 +772,19 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
                                       if dist > 1e-9 else 0.0)
             if g < min_gap:
                 min_gap, gap_t = g, t
+        if box_removed_t is not None and not box_freed_way:   # ADR-109 S-18: over the freed space
+            box_freed_way = any(in_poly(robot.x, robot.y, p) for p in boxes)
+        if live_boxes:                     # ADR-107: clearance to the boxes, and contacts with them
+            bg = min(poly_dist(robot.x, robot.y, p) for p in live_boxes) - 0.257
+            box_gap = min(box_gap, bg)
+            if bg - (BODY_REACH_M - 0.257) < box_gap_body:   # ADR-112: the footprint lies within BODY_REACH_M of the axis
+                box_gap_body = min(box_gap_body, min(body_gap(robot.x, robot.y, robot.yaw, p) for p in live_boxes))
+            if bg < 0.0 and not box_in:
+                box_contacts += 1
+                box_speed.append(round(robot.v, 3))
+            box_in = bg < 0.0
+        if probe is not None:              # ADR-110 step 1: diagnostic recording only
+            probe(t, robot, base, path)
         hit = [k for k, p in enumerate(spots) if p is not None and math.hypot(p[0] - robot.x, p[1] - robot.y) < CONTACT]
         touching = bool(hit)
         if touching and not in_contact:
@@ -537,15 +805,69 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
             lx, ly = robot.x - 0.064 * math.cos(robot.yaw), robot.y - 0.064 * math.sin(robot.yaw)
             seen_as = workers if noise_rng is None else [(x + noise_rng.gauss(0.0, tracker_noise),
                                                           y + noise_rng.gauss(0.0, tracker_noise), r) for x, y, r in workers]
-            ranges = [raycast(lx, ly, robot.yaw + k * INC, seen_as, site) for k in range(N_BEAMS)]
+            ranges = [raycast(lx, ly, robot.yaw + k * INC, seen_as, truth) for k in range(N_BEAMS)]
+            true_ranges = ranges if (scan_probe is not None or pre_update is not None) else None   # ADR-113: noise-free
+            if lidar_rng is not None:      # ADR-109 sensor stress: dropouts, then noise on real returns
+                ranges = [RMAX if lidar_rng.random() < lidar_noise[1] else
+                          (r if r >= RMAX else min(RMAX, max(0.0, r + lidar_rng.gauss(0.0, lidar_noise[0]))))
+                          for r in ranges]
+                if dropout_inf:            # ADR-113 amendment 4: no return is +inf, never a point at the range limit
+                    ranges = [float('inf') if r >= RMAX else r for r in ranges]
+            if live_boxes and box_seen is None:   # ADR-107: the first beam that ends on a box
+                for k, r in enumerate(ranges):
+                    if r < RMAX:
+                        hx, hy = lx + r * math.cos(robot.yaw + k * INC), ly + r * math.sin(robot.yaw + k * INC)
+                        if min(poly_dist(hx, hy, p) for p in boxes) < 1.5 * RES:
+                            box_seen = (t, min(poly_dist(robot.x, robot.y, p) for p in boxes) - 0.257)
+                            break
             for k, p in enumerate(spots):   # first sight: in lidar range with a free line to the worker's centre
                 if p is not None and k not in first_seen and math.hypot(p[0] - lx, p[1] - ly) <= RMAX + radii[k] \
                         and line_of_sight(GRID, (lx, ly), p):
                     first_seen[k] = (t, robot.x, robot.y)
+                if p is not None and k not in first_exists:   # output only (ADR-024 check, both arms): its first scan
+                    dist = math.hypot(p[0] - lx, p[1] - ly)
+                    first_exists[k] = (t, dist, first_seen.get(k, (None,))[0] == t)
             cells, kept, _ = pc.scan_hits(GRID, (robot.x, robot.y, robot.yaw), ranges, 0.0, INC, 0.12, RMAX)
+            if pre_update is not None:     # ADR-113 Phase 2: the oracle arm's ground-truth labels for this scan
+                pre_update(t, (lx, ly), robot.yaw, true_ranges, ranges, cells, kept, spots, radii, seen_as, live_boxes,
+                           world)
+            blockers_before = dc.blocker_snapshot(world) if dropped is not None else None
+            mem_before, last_t_before = (dict(world.memory), world.last_t) if guard.releases else (None, None)
             world.update(t, (lx, ly), robot.yaw, ranges, 0.0, INC, RMAX, cells, kept)
+            if mem_before is not None:     # B3F: the memory cells the lidar saw through, as planner_node.on_scan
+                freed_now = dg.seen_through_cleared(world, mem_before, last_t_before, t, (lx, ly), robot.yaw, ranges,
+                                                    0.0, INC, RMAX)
+            soft_before = set(dropped.cells()) if (dropped is not None and mem_before is not None) else None
+            if dropped is not None:        # the dropped-cell soft cost, as planner_node.on_scan
+                dropped.update(world, t, (lx, ly), robot.yaw, ranges, 0.0, INC, RMAX, cells,
+                               dc.classify(world, blockers_before))
+                _soft_measure(soft_stats, dropped, world, site, truth, spots, radii)
+            if mem_before is not None:     # B3F: and the soft cells it saw through
+                freed_now |= dg.soft_seen_free(world, soft_before, dropped, last_t_before, t, (lx, ly), robot.yaw,
+                                               ranges, 0.0, INC, RMAX, cells)
+                guard.on_scan(t, freed_now, world.memory)
+            if scan_probe is not None:     # ADR-113: ground-truth recording only
+                scan_probe(t, (lx, ly), robot.yaw, true_ranges, ranges, cells, kept, spots, radii, seen_as, live_boxes,
+                           world)
             obs = world.obstacle_cells()
-            pred = world.people_layers((robot.x, robot.y), robot.yaw)   # as planner_node.on_scan (ADR-042)
+            if boxes and box_known_t is None and not truth.box_cells.isdisjoint(obs):
+                box_known_t = t                # ADR-107: a box cell is in the robot's obstacle memory
+            if box_removed_t is not None and box_cleared_t is None and removed_cells.isdisjoint(obs):
+                box_cleared_t = t              # ADR-109 S-18: no cell of the removed boxes is left
+            if box_remove_s is not None and box_removed_t is None and box_known_t is not None \
+                    and t >= box_known_t + box_remove_s - 1e-9:
+                box_removed_t, removed_cells, live_boxes = t, set(truth.box_cells), []   # ADR-109 S-18: taken away
+                truth = site                   # from the next scan the lidar no longer sees them
+            guard.tick(t)
+            sh_ = stuck['hist']           # output only: stuck time (moved < STUCK_M over the last STUCK_S)
+            sh_.append((t, robot.x, robot.y))
+            while sh_ and t - sh_[0][0] > STUCK_S + 1e-9:
+                sh_.popleft()
+            if departed_t is not None and t - sh_[0][0] >= STUCK_S - 1e-9 and \
+                    math.hypot(robot.x - sh_[0][1], robot.y - sh_[0][2]) < STUCK_M:
+                stuck['s'] += SOFT_SCAN_S
+            lay = dropped if (dropped is not None and (not guard.gates_soft or guard.active(t))) else None
+            pred = dc.layers(world.people_layers((robot.x, robot.y), robot.yaw), lay)   # as planner_node.on_scan
             new_person = world.take_blocker_cleared() or new_person   # as planner_node
             gate = []                      # ADR-089: the side gate while the person passed stands lethal ahead
             if interaction != 'manoeuvre' and ls.HOLD:
@@ -637,6 +959,12 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
                         new += rp.turn_cost(cand, (robot.x, robot.y), robot.yaw)
                     sw, why = rp.decide(rp.BLOCKED if force_blocked else 'check', cur, new, t, last_switch, new_person,
                                         wait)
+                    freed = (sw and why == dg.BETTER and guard.releases and guard.active(t) and bool(guard.freed)
+                             and pc.path_blocked_ahead(cand, [world.centre(c) for c in guard.freed],
+                                                       (robot.x, robot.y), 0.33))   # B3F: the blocked test's radius
+                    sw, why = guard.filter(t, sw, why, freed)   # dither guard: B2/B3 hold a cheaper-path switch
+                    if sw:
+                        guard.on_switch(t, why, math.hypot(GOAL[0] - robot.x, GOAL[1] - robot.y))
                     force_blocked = False
                     new_person = False
                     if TRACE and workers:
@@ -697,6 +1025,23 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
                                            rec.rear_is_free(pts), planned=getattr(lane, 'exec_profile', None),
                                            extra_cap=0.0 if brake_hold else reach_cap, warn_gap=warn_gap,
                                            state=smoother.state() if mc.PREDICT_RESPONSE else None)   # ADR-094
+            if f5['wall'] is not None:   # ADR-109 F5: the current path crosses a known cell; drive up to the stop point
+                ahead = pc.path_ahead_of(path, (px, py)) if path else []
+                left = pc.path_crossing_arc(ahead, [f5['wall']], 0.05, skip_m=0.0)
+                need = mc.stop_gap(robot.v) + robot.v * lag_s + F5_STOP_MARGIN_M
+                if left is None:
+                    f5['wall'] = None      # the robot left that path (a new plan, or it passed by)
+                elif left <= need:
+                    if not f5['holding']:
+                        f5['stops'] += 1
+                        f5['stop_gap'].append(round(left, 2))
+                    f5['holding'] = True
+                    f5['stop_s'] += CTRL_DT_F5
+                    v, w, hold, hard = 0.0, 0.0, hold or 'path invalid (F5)', hard
+                else:
+                    f5['holding'] = False
+            else:
+                f5['holding'] = False
             if diagnostic == 'oracle_stop' and oracle_holds(t, spots, first_seen, tracker.ahead, (robot.x, robot.y)):
                 v, w, hold, hard = 0.0, 0.0, None, False   # ADR-066: stop at first sight while the worker is in the way
             if diagnostic == 'onset_stop':                 # ADR-068 gate: brake at a seen worker's true start
@@ -719,6 +1064,9 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
             if keep is not None:
                 state_tr.append((t, cmd.linear, v, hold, hard, speed.gap, speed.yielding, lane.active, lane.bay is not None,
                                  bool(getattr(speed, 'executing', False)), getattr(speed, 'terms', None)))   # ADR-066
+            if hard and not hard_prev:
+                hard_n += 1                            # measurement only
+            hard_prev = bool(hard)
             if hard and cmd.is_last and 0 <= cmd.remaining_dist <= 0.32:
                 return res(True)                       # the standoff at the goal rack
             act = recovery.update(bool(hold), t, rec.rear_is_free(pts), may_back_up=hard)
