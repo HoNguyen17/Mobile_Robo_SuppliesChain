@@ -130,7 +130,7 @@ svg_content = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" w
 </svg>
 """
 
-with open("d:/Project/Mobile_Robo_SuppliesChain/benchmark_charts.svg", "w", encoding="utf-8") as f:
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "benchmark_charts.svg"), "w", encoding="utf-8") as f:
     f.write(svg_content)
 
 print("[CHARTS] Successfully exported benchmark_charts.svg")

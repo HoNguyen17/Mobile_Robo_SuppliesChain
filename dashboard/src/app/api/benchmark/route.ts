@@ -4,7 +4,7 @@ import { NextResponse } from 'next/server';
 
 export async function GET() {
   try {
-    const filePath = path.resolve(process.cwd(), '..', 'benchmark_comprehensive_results.json');
+    const filePath = path.resolve(process.cwd(), '..', 'docs', 'manipulator', 'benchmark_comprehensive_results.json');
     if (!fs.existsSync(filePath)) {
       return NextResponse.json(
         { error: 'Benchmark results file not found yet.' },

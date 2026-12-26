@@ -1,5 +1,7 @@
 # ADR-072: The Operator Dashboard Contract
 
+**Superseded in practice (2026-12-13, team decision):** the project uses the team's dashboard (`dashboard/`), linked to the mission node by [ADR-101](ADR-101-the-team-dashboard-talks-to-our-mission-node.md); the page built against this contract was not continued, and its package `ros1/warehouse_dashboard` was removed on 2026-12-26 (it is in the git history). The decisions below are kept as the record.
+
 **Status:** Accepted and frozen 2026-11-28 (contract version 1), before any page or node is built against it. Part of goal 4 of `reports/Design to reach all six goals.md`, which the user approved on 2026-11-28 and ranked last. · Operations only: **no robot node reads or writes any topic named here**, and the A/B tools (`ab_run`, `ab_batch`, `run_all`) are untouched. · Adds `ros1/warehouse_dashboard/web/contract.json` (the machine-readable table), `src/warehouse_dashboard/contract.py` and `test/test_contract.py`. The page, the fake backend, the mission queue (ADR-074) and the inline scene (ADR-073) are built against this file.
 
 ## Context

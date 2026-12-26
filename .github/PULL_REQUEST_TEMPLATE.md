@@ -1,34 +1,23 @@
-## Proposed change(s)
+## What and why
 
-Describe the changes made in this PR.
+<!-- One or two sentences: what this changes, and why. Link the issue or ADR if there is one. -->
 
-### Useful links (GitHub issues, JIRA tickets, forum threads, etc.)
-
-Provide any relevant links here.
-
-### Types of change(s)
+## Type
 
 - [ ] Bug fix
 - [ ] New feature
-- [ ] Code refactor
-- [ ] Documentation update
-- [ ] Other (please describe)
+- [ ] Robot behaviour change (needs an ADR with its decision rule, see README-TEAM.md section 6)
+- [ ] Unity scene or C# change
+- [ ] Documentation or tooling
 
-## Testing and Verification
+## Checks (README-TEAM.md section 5)
 
-Please describe the tests that you ran to verify your changes. Please also provide instructions, ROS packages, and Unity project files as appropriate so we can reproduce the test environment.
+- [ ] The three Python test suites pass in WSL (`turtlebot_control`, `warehouse_mission`, `warehouse_eval`)
+- [ ] `cd ~/nav_ws && catkin_make` succeeds and `roslaunch warehouse_bringup bringup.launch` starts
+- [ ] Unity C# changed: the project compiles and the Test Runner passes
+- [ ] `scenarios.yaml` changed: `scenarios.json` exported again
+- [ ] No generated or local files (`Library/`, `Temp/`, `Logs/`, `infra/.env`, benchmark output, incidental scene edits)
 
-### Test Configuration:
-- Unity Version: [e.g. Unity 2020.2.0f1]
-- Unity machine OS + version: [e.g. Windows 10]
-- ROS machine OS + version: [e.g. Ubuntu 18.04, ROS Noetic]
-- ROS–Unity communication: [e.g. Docker]
+## How it was checked
 
-## Checklist
-- [ ] Ensured this PR is up-to-date with the `dev` branch
-- [ ] Created this PR to target the `dev` branch
-- [ ] Added tests that prove my fix is effective or that my feature works
-- [ ] Updated the [Changelog](../CHANGELOG.md) and described changes in the [Unreleased section](../CHANGELOG.md#unreleased)
-- [ ] Updated the documentation as appropriate
-
-## Other comments
+<!-- Tests added, and what you saw in Unity if you ran it (scene, box, what happened). -->
