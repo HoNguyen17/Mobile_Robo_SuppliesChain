@@ -116,3 +116,19 @@ class PlannerSchedulingSourceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScanCountsAreNotRebound(unittest.TestCase):
+    """2026-12-27: on_scan's dropped-static count from scan_hits was rebound to the dropped-cell soft cost (None or an
+    object), so the throttled overlay log raised every 5 s and skipped that scan's early-replan check in Unity."""
+
+    def test_the_names_from_scan_hits_keep_their_values(self):
+        _src, tree = load("planner_node.py")
+        func = method(tree, "GridPlannerNode", "on_scan")
+        first = [n for n in ast.walk(func) if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+                 and getattr(n.value.func, "id", None) == "scan_hits"]
+        self.assertEqual(len(first), 1)
+        names = {e.id for e in first[0].targets[0].elts}
+        stores = [n.id for n in ast.walk(func) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in names]
+        for name in names:
+            self.assertEqual(stores.count(name), 1, "%s is rebound after scan_hits in on_scan" % name)

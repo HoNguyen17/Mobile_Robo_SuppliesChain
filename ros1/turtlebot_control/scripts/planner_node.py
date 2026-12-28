@@ -286,8 +286,8 @@ class GridPlannerNode:
         now = rospy.Time.now().to_sec()
         filter_static = self._get_param_cached("~filter_static_hits", True)
         use_plan_radius = self._get_param_cached("~blocked_use_plan_radius", True)
-        new_cells, kept, dropped = scan_hits(maps.grid, robot, msg.ranges, msg.angle_min, msg.angle_increment,
-                                             msg.range_min, msg.range_max, filter_static)
+        new_cells, kept, dropped_static = scan_hits(maps.grid, robot, msg.ranges, msg.angle_min, msg.angle_increment,
+                                                    msg.range_min, msg.range_max, filter_static)
         grid = maps.grid
         stamp = getattr(getattr(msg, "header", None), "stamp", None)
         t_scan = _sec(stamp) if stamp is not None and _sec(stamp) > 0.0 else now
@@ -365,7 +365,7 @@ class GridPlannerNode:
         else:
             check_radius = 0.38
         rospy.loginfo_throttle(5.0, "scan overlay: kept %d, dropped_static %d, filter=%s, check_radius=%.2f",
-                               len(kept), dropped, filter_static, check_radius)
+                               len(kept), dropped_static, filter_static, check_radius)
         # ADR-032: look for a better path at once when an obstacle is on the path ahead, else once per PERIODIC_S;
         # whether the new path is taken is decided in plan_for_goal (replan_policy.decide)
         if self.current_path_corners and self.latest_goal is not None:
