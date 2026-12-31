@@ -85,5 +85,47 @@ class RecoveryTest(unittest.TestCase):
             self.assertIsNone(rec.event(a, 0, 0.0))
 
 
+
+class PeopleWaitTest(unittest.TestCase):
+    """PEOPLE_WAIT (development, off): a hold for a person does not run the recovery timer."""
+    def setUp(self):
+        self.old = rec.PEOPLE_WAIT
+
+    def tearDown(self):
+        rec.PEOPLE_WAIT = self.old
+
+    def hold(self, r, seconds, person, t0=0.0, dt=0.05):
+        acts, t = [], t0
+        while t < t0 + seconds - 1e-9:
+            acts.append(r.update(True, t, True, may_back_up=False, person=person))
+            t += dt
+        return acts, t
+
+    def test_off_by_default_and_then_unchanged(self):
+        self.assertFalse(rec.PEOPLE_WAIT)
+        acts, _ = self.hold(rec.Recovery(), rec.WAIT_S + 0.2, person=True)
+        self.assertIn(rec.CLEAR, acts)
+
+    def test_a_long_wait_for_a_person_never_clears_or_aborts(self):
+        rec.PEOPLE_WAIT = True
+        r = rec.Recovery()
+        acts, _ = self.hold(r, 4 * rec.WAIT_S * rec.MAX_CYCLES, person=True)
+        self.assertEqual(set(acts), {rec.HOLD})
+        self.assertEqual(r.cycles, 0)
+
+    def test_a_static_hold_after_a_person_hold_waits_its_own_full_time(self):
+        rec.PEOPLE_WAIT = True
+        r = rec.Recovery()
+        _, t = self.hold(r, rec.WAIT_S - 0.5, person=True)
+        acts, t2 = self.hold(r, rec.WAIT_S - 0.1, person=False, t0=t)
+        self.assertEqual(set(acts), {rec.HOLD})          # not cleared 0.5 s into the static hold
+        acts, _ = self.hold(r, 0.3, person=False, t0=t2)
+        self.assertIn(rec.CLEAR, acts)
+
+    def test_the_person_hold_reason_is_the_speed_layers(self):
+        import motion_control as mc
+        self.assertEqual(mc.YIELD_HOLD, "yielding to a worker")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,14 @@
   <arg name="manoeuvre_commit" default="" doc="With interaction:=manoeuvre, the commitment parts (ADR-064), e.g. hold,side,pivot,release; empty: none"/>
   <arg name="wait_scan_pose"   default="true" doc="ADR-087 (adopted 2026-12-08): a scan waits (at most 0.1 s) for a pose stamped at or after it before it is projected; false: the robot before ADR-087"/>
   <arg name="dither_guard"     default="" doc="Development candidate, not adopted: the dither guard, B3 for the selected variant (also B1, B2); empty: off"/>
+  <arg name="turn_guard" default="false" doc="Development, not adopted: footprint-aware turn on the spot (turn_guard.py); false: off"/>
+  <arg name="pivot_people" default="false" doc="Development, not adopted: people-aware turn on the spot (motion_control.PIVOT_PEOPLE); false: off"/>
+  <arg name="pivot_best" default="true" doc="Adopted 2026-12-29 (v3.1): best-available manoeuvre beside a person (motion_control.PIVOT_BEST); false: off"/>
+  <arg name="turn_rate" default="" doc="ADR-116 (not adopted 2026-12-29): turn on the spot at the robot rate, cap,ramp (for example 1.8,3.0); empty: as launched (1.0 rad/s, 2.0 rad/s^2)"/>
+  <arg name="best_enough" default="0.15" doc="Adopted 2026-12-30 (ADR-117): the quickest manoeuvre beside a person that keeps this many metres; empty: v3.1, the most room"/>
+  <arg name="handover_band" default="true" doc="Adopted 2026-12-30 (ADR-118): the hand-over band of ADR-098 with waits for people outside the recovery timer; false: ADR-117 as before"/>
+  <arg name="release_dwell" default="" doc="ADR-119 (not adopted 2026-12-31): seconds the way must stay clear after a yield before the robot drives on; empty (default): off"/>
+  <arg name="pending_after_you" default="true" doc="Adopted 2026-12-31 (ADR-120 amendment 1): a worker slowing down to let the robot pass keeps the robot's current hold (start brake, after-you or yield) until after-you takes over; false: ADR-118 as before"/>
 
   <param name="/use_sim_time" value="true"/>
   <param name="/nav/max_lin" value="$(arg max_lin)"/>
@@ -33,5 +41,14 @@
     <param name="dither_guard" value="$(arg dither_guard)"/>
   </node>
 
-  <node pkg="turtlebot_control" type="path_follower.py" name="path_follower" output="screen" respawn="true"/>
+  <node pkg="turtlebot_control" type="path_follower.py" name="path_follower" output="screen" respawn="true">
+    <param name="turn_guard" value="$(arg turn_guard)"/>
+    <param name="pivot_people" value="$(arg pivot_people)"/>
+    <param name="pivot_best" value="$(arg pivot_best)"/>
+    <param name="turn_rate" value="$(arg turn_rate)"/>
+    <param name="best_enough" value="$(arg best_enough)"/>
+    <param name="handover_band" value="$(arg handover_band)"/>
+    <param name="release_dwell" value="$(arg release_dwell)"/>
+    <param name="pending_after_you" value="$(arg pending_after_you)"/>
+  </node>
 </launch>

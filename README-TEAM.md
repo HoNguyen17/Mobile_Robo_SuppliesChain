@@ -11,7 +11,8 @@ nguyen (group version, 2026-12-07)
    \
     Nhan-ab-benchmark: merge with Nhan's navigation (2026-12-13), ADR-100 to 102 (2026-12-14)
                           \
-                           team-main (2026-12-26): code update, package READMEs, clean-up  <- work here
+                           team-main (2026-12-26): code update, package READMEs, clean-up
+                           team-main (2026-12-31): four navigation improvements (ADR-117, 118, 120, 121)  <- work here
 ```
 
 - **The group's version of 2026-12-07** (`nguyen`): the operations scene with the 144-slot racks and the arm, the
@@ -20,6 +21,16 @@ nguyen (group version, 2026-12-07)
   lane round a person walking towards it or standing beside the path, brakes for a person who starts walking towards
   it, and lets a person who stopped for it go first. In the offline harness, on the same 2,700 runs, it touched a
   worker in 4 runs against 688 for the follower of 12-07.
+- **Navigation update of 2026-12-31** (on by default; each passed an offline judging on fresh seeds and a 90-run
+  Unity check, except ADR-121, switched on as a recorded trade-off; see
+  [ros1/turtlebot_control/README.md](ros1/turtlebot_control/README.md) section 2 for the launch arguments):
+  - before turning on the spot beside a person, the robot first takes a short move so the turn keeps clear of them
+    (ADR-121), and the quickest such move that still keeps 0.15 m (ADR-117);
+  - it waits for a worker who is slowing down until they have nearly stopped, and such waits no longer start the
+    "stuck" recovery (ADR-118);
+  - it no longer sets off into a worker who is slowing down to let it pass (ADR-120).
+  In the last 90-run Unity check: 90/90 goals, no contact with a worker, and stop-and-go "creep" 12 -> 3 episodes
+  against the robot without ADR-120.
 - **Nhan's mission node** (`ros1/warehouse_mission`): waits for Unity's acknowledgement before it drives on, and
   talks to the dashboard.
 - **The history is kept.** `team-main` continues `Nhan-ab-benchmark` (and through it `nguyen`), so every older
@@ -114,7 +125,7 @@ PYTHONPATH="warehouse_mission/src:warehouse_eval/src" python3 -m unittest discov
 PYTHONPATH="warehouse_mission/src:warehouse_eval/src" python3 -m unittest discover -s warehouse_eval/test
 ```
 
-All three end with `OK` on this branch (2026-12-26: 1,634 with 3 skipped, 54 and 142 tests). The Unity side has its own EditMode and PlayMode
+All three end with `OK` on this branch (2026-12-31: 1,851 with 4 skipped, 54 and 142 tests). The Unity side has its own EditMode and PlayMode
 tests in the Unity Test Runner (`Window > General > Test Runner`).
 
 ## 6. How we work on this branch

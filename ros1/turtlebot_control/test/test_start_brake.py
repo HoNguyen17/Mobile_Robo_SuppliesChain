@@ -443,6 +443,129 @@ class Adr084BrakeLeaveTest(unittest.TestCase):
         self.assertEqual(2, b.reholds)                   # both new holds came within REHOLD_S of the first ending
 
 
+class PendingAfterYouTest(unittest.TestCase):
+    """Pending after-you (development, off by default): while the robot is already held, a person slowing down where
+    after-you would take over keeps it held until they stand, so the robot does not set off and stop again."""
+
+    def setUp(self):
+        self.saved = sb.AY_PENDING, sb.AY_PENDING_SHARE, sb.AY_PENDING_MAX_S, sb.AFTER_YOU_S, sb.AY_WALK_MPS
+        sb.AFTER_YOU_S, sb.AY_WALK_MPS = 3.0, 0.15
+
+    def tearDown(self):
+        sb.AY_PENDING, sb.AY_PENDING_SHARE, sb.AY_PENDING_MAX_S, sb.AFTER_YOU_S, sb.AY_WALK_MPS = self.saved
+
+    def test_off_by_default(self):
+        self.assertFalse(self.saved[0])
+        self.assertFalse(sb.StartBrake(release=True).yielding)
+
+    @staticmethod
+    def _slow_then_stand(t):
+        """Walks towards the path (-y) at 0.5 m/s, slows to 0.2 m/s at t 1 (into the lane at t 1.5), stands at t 2."""
+        if t < 1.0 - 1e-9:
+            return [track(1, 1.0, 0.9 + 0.5 * (1.0 - t), 0.0, -0.5)]
+        if t < 2.0 - 1e-9:
+            return [track(1, 1.0, 0.9 - 0.2 * (t - 1.0), 0.0, -0.2)]
+        return [track(1, 1.0, 0.7)]
+
+    def _run(self, on, yielding, make, t_end=3.0):
+        sb.AY_PENDING = on
+        b = sb.StartBrake(release=True)
+        b.yielding = yielding
+        return b, dict(feed(b, 0.0, t_end, make))
+
+    def test_a_slowing_person_keeps_a_yielding_robot_held_until_after_you_takes_over(self):
+        b, out = self._run(True, True, self._slow_then_stand)
+        self.assertTrue(out[1.6] and out[1.8], out)          # slowing in the lane: pending
+        self.assertTrue(out[2.0] and out[2.8], out)          # standing: after-you itself
+        self.assertFalse(out[1.2], out)                      # not yet in the lane
+        self.assertGreater(b.pend_steps, 0)
+        self.assertEqual(1, b.ay_holds)
+
+    def test_off_the_robot_is_free_until_the_person_stands(self):
+        b, out = self._run(False, True, self._slow_then_stand)
+        self.assertFalse(out[1.6] or out[1.8], out)
+        self.assertTrue(out[2.0], out)
+        self.assertEqual(0, b.pend_steps)
+
+    def test_only_delays_a_release_never_holds_a_robot_that_is_not_held(self):
+        b, out = self._run(True, False, self._slow_then_stand)
+        self.assertFalse(out[1.6] or out[1.8], out)
+        self.assertEqual(0, b.pend_steps)
+
+    def test_a_person_walking_on_at_their_speed_is_not_pending(self):
+        b, out = self._run(True, True, lambda t: [track(1, 1.0, 1.4 - 0.5 * t, 0.0, -0.5)], t_end=2.0)
+        self.assertEqual(0, b.pend_steps)
+        self.assertFalse(any(out.values()), out)
+
+    def test_at_most_pending_max_s_per_person(self):
+        sb.AY_PENDING_MAX_S = 0.4
+        b, out = self._run(True, True, self._slow_then_stand)
+        pend = [t for t, h in out.items() if h and t < 2.0 - 1e-9]
+        self.assertTrue(pend and max(pend) - min(pend) <= 0.4 + 1e-6, out)
+
+
+
+class PendingYieldTest(unittest.TestCase):
+    """ADR-120 amendment 1 (development, off by default): a pending after-you continues the hold the robot is in. Held
+    only by the speed layer's yield: no brake hold, `pending_yield` instead (the yield goes on, its escapes pass)."""
+
+    def setUp(self):
+        self.saved = (sb.AY_PENDING, sb.AY_PENDING_YIELD, sb.AY_PENDING_SHARE, sb.AY_PENDING_MAX_S, sb.AFTER_YOU_S,
+                      sb.AY_WALK_MPS)
+        sb.AFTER_YOU_S, sb.AY_WALK_MPS = 3.0, 0.15
+        sb.AY_PENDING, sb.AY_PENDING_YIELD = True, True
+
+    def tearDown(self):
+        (sb.AY_PENDING, sb.AY_PENDING_YIELD, sb.AY_PENDING_SHARE, sb.AY_PENDING_MAX_S, sb.AFTER_YOU_S,
+         sb.AY_WALK_MPS) = self.saved
+
+    def test_off_by_default(self):
+        self.assertFalse(self.saved[1])
+        self.assertFalse(sb.StartBrake(release=True).pending_yield)
+
+    def _run(self, yielding, brake_at=None, t_end=3.0):
+        """(hold, pending_yield) per scan; brake_at: the scan at which a brake hold is in force from before."""
+        b = sb.StartBrake(release=True)
+        b.yielding = yielding
+        out, t = {}, 0.0
+        while t < t_end - 1e-9:
+            tt = round(t, 2)
+            if brake_at is not None and abs(tt - brake_at) < 1e-6:
+                b._holding = True
+            out[tt] = (b.update(tt, ROBOT, AHEAD, PendingAfterYouTest._slow_then_stand(t)), b.pending_yield)
+            t += SCAN
+        return b, out
+
+    def test_held_only_by_the_yield_the_yield_goes_on_not_the_brake(self):
+        b, out = self._run(True)
+        self.assertEqual(out[1.6], (False, True), out)       # slowing in the lane: no brake hold, the yield goes on
+        self.assertEqual(out[1.8], (False, True), out)
+        self.assertEqual(out[1.2], (False, False), out)      # not yet in the lane
+        self.assertTrue(out[2.0][0] and not out[2.0][1], out)  # standing: after-you itself, a brake hold
+        self.assertGreater(b.pend_steps, 0)
+        self.assertEqual(1, b.ay_holds)
+
+    def test_held_by_the_brake_the_brake_hold_goes_on(self):
+        b, out = self._run(False, brake_at=1.6)
+        self.assertEqual(out[1.6], (True, False), out)
+        self.assertEqual(out[1.8], (True, False), out)       # continued: the pending hold is the brake's own now
+
+    def test_not_held_nothing_is_kept(self):
+        b, out = self._run(False)
+        self.assertFalse(any(out[t][0] or out[t][1] for t in (1.6, 1.8)), out)
+        self.assertEqual(0, b.pend_steps)
+
+    def test_capped_at_pending_max_s(self):
+        sb.AY_PENDING_MAX_S = 0.4
+        b, out = self._run(True)
+        kept = [t for t, (h, k) in out.items() if k]
+        self.assertTrue(kept and max(kept) - min(kept) <= 0.4 + 1e-6, out)
+
+    def test_off_the_first_version_holds_by_the_brake(self):
+        sb.AY_PENDING_YIELD = False
+        b, out = self._run(True)
+        self.assertEqual(out[1.6], (True, False), out)
+
 
 if __name__ == "__main__":
     unittest.main()

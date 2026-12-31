@@ -206,7 +206,16 @@ class PlannerNodeTest(unittest.TestCase):
                             node.on_cancel(object())
 
                         fake.sim_time += 2.0  # past the 1 s throttle of the early replan
-                        see_hit_ahead(node, fake)
+                        # The periodic replan (replan_policy.PERIODIC_S) fires on the first of these scans, before the
+                        # tracker has confirmed the hit, and runs on the scheduler's thread: waiting after each scan
+                        # makes its outcome independent of thread timing (it used to race the next two scans).
+                        for k in range(3):
+                            if k:
+                                fake.sim_time += 0.2
+                            see_hit_ahead(node, fake, scans=1)
+                            self.assertTrue(node.scheduler.wait_idle(WAIT))
+                        fake.sim_time += 1.0  # past the periodic replan again: the hit is confirmed now
+                        see_hit_ahead(node, fake, scans=1)
                         self.assertTrue(node.scheduler.wait_idle(WAIT))
                         self.assertEqual(len(self.paths(fake)), 1 if cancel else 2)
 

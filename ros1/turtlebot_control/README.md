@@ -35,9 +35,9 @@ Unity                                 turtlebot_control
 | `plan_scheduler.py` | One plan at a time, off the ROS callback threads ([ADR-016](../../docs/ADR-016-planner-scheduling.md)) |
 | `replan_policy.py` | A new plan replaces the current one only when the path is blocked or the new one is clearly better ([ADR-032](../../docs/ADR-032-replan-policy.md)) |
 | `lane_shift.py` | Passing people: a lane change for a person walking towards the robot, held until the person is passed ([ADR-042](../../docs/ADR-042-human-like-navigation.md), [ADR-089](../../docs/ADR-089-hold-the-lane-change-until-passed.md)); also beside a person who stopped next to the path ([ADR-099](../../docs/ADR-099-lane-change-for-a-person-who-stopped-beside-the-path.md), [ADR-100](../../docs/ADR-100-lane-change-trigger-sees-the-stop-on-time.md)) |
-| `motion_control.py` | The follower's controller and speed layer, and the braking-curve goal approach ([ADR-091](../../docs/ADR-091-braking-curve-goal-approach.md), [ADR-095](../../docs/ADR-095-goal-approach-allows-for-the-robot-response.md)) |
-| `start_brake.py` | Brake when a standing person starts towards the path, with its release rule ([ADR-069](../../docs/ADR-069-start-brake-with-release.md), [ADR-084](../../docs/ADR-084-start-brake-lets-go-of-a-person-left-behind.md)), and "after you" ([ADR-079](../../docs/ADR-079-after-you.md), [ADR-080](../../docs/ADR-080-after-you-for-a-hesitant-step.md)) |
-| `recovery.py` | Wait, clear the remembered obstacles, back up, replan, give up cleanly |
+| `motion_control.py` | The follower's controller and speed layer, and the braking-curve goal approach ([ADR-091](../../docs/ADR-091-braking-curve-goal-approach.md), [ADR-095](../../docs/ADR-095-goal-approach-allows-for-the-robot-response.md)); a short move before a turn on the spot that would sweep the body close to a person ([ADR-121](../../docs/ADR-121-best-available-manoeuvre-beside-a-person.md), the quickest one with enough room [ADR-117](../../docs/ADR-117-quickest-manoeuvre-with-enough-room.md)); the yield hands over to the people limit in a band ([ADR-118](../../docs/ADR-118-hand-over-band-with-waits-for-people-outside-recovery.md)) |
+| `start_brake.py` | Brake when a standing person starts towards the path, with its release rule ([ADR-069](../../docs/ADR-069-start-brake-with-release.md), [ADR-084](../../docs/ADR-084-start-brake-lets-go-of-a-person-left-behind.md)), and "after you" ([ADR-079](../../docs/ADR-079-after-you.md), [ADR-080](../../docs/ADR-080-after-you-for-a-hesitant-step.md)); no release into a person who is slowing down to let the robot pass ([ADR-120](../../docs/ADR-120-pending-after-you.md)) |
+| `recovery.py` | Wait, clear the remembered obstacles, back up, replan, give up cleanly; a wait for a person does not count as being stuck ([ADR-118](../../docs/ADR-118-hand-over-band-with-waits-for-people-outside-recovery.md)) |
 | `nav_common.py` | Small shared helpers: result JSON, parameter checks, waiting for `/clock`, a goal ends at arrival ([ADR-102](../../docs/ADR-102-a-goal-ends-at-arrival.md)) |
 | `path_tracker.py` | Path state for the follower (and the older P controller and flank check) |
 
@@ -49,6 +49,17 @@ The exact file names of the ADRs are in [docs/README.md](../../docs/README.md). 
 **Default = the robot as decided.** Every behaviour above is on when you start `bringup.launch` with no arguments.
 Each switch in the code has a comment saying which ADR set it and whether it was adopted, for example
 `lane_shift.HOLD = True  # adopted 2026-12-08 by its rule (docs/ADR-089 ...)`.
+
+Four of the behaviours above are switched on through launch arguments. Their module defaults in the code stay off, so
+an offline harness run must set them itself to match the launched robot. To compare with the robot before them, turn
+them off at launch:
+
+| Launch argument | Default | ADR | Off |
+|---|---|---|---|
+| `pivot_best` | `true` | [ADR-121](../../docs/ADR-121-best-available-manoeuvre-beside-a-person.md) | `pivot_best:=false` |
+| `best_enough` | `0.15` | [ADR-117](../../docs/ADR-117-quickest-manoeuvre-with-enough-room.md) | `best_enough:=` (empty) |
+| `handover_band` | `true` | [ADR-118](../../docs/ADR-118-hand-over-band-with-waits-for-people-outside-recovery.md) | `handover_band:=false` |
+| `pending_after_you` | `true` | [ADR-120](../../docs/ADR-120-pending-after-you.md) | `pending_after_you:=false` |
 
 The code also contains candidates that were tried and **not adopted**. They are off and change nothing unless you
 turn them on. Do not turn them on for a demo or a result:
@@ -62,7 +73,10 @@ turn them on. Do not turn them on for a demo or a result:
 | `STATIC_GRADIENT_X`, `SMOOTH_STATIC_GUARD` | `planner_core.py` | Clearance variants near static boxes (ADR-110) |
 | `PERSON_HOLDS` | `replan_policy.py` | A route change that holds (ADR-103) |
 | `RESTOP_S`, `LEAVE_RELEASE` | `start_brake.py` | More release rules for the start brake (ADR-078, ADR-083) |
-| `HANDOVER_BAND`, `PREDICT_RESPONSE` | `motion_control.py` | Yield hand-over and predicted response (ADR-098, ADR-094) |
+| `PREDICT_RESPONSE` | `motion_control.py` | Predicted response (ADR-094). `HANDOVER_BAND` (ADR-098) is on through `handover_band`, above |
+| `turn_guard:=true` | launch argument, `turn_guard.py` | A footprint-aware turn on the spot (December 2026, closed: failed its latency bar) |
+| `turn_rate:=cap,ramp` | launch argument | A faster turn on the spot (ADR-116, stopped at its development screen) |
+| `release_dwell:=seconds` | launch argument | A wait after a yield before the robot drives on (ADR-119, failed its judging) |
 | `CURVE_R_M` | `lane_shift.py` | Curved lane change (ADR-081) |
 | `pre_turn.py`, `escape_moves.py`, `reach_limit.py`, `shared_people.py`, `manoeuvre_policy.py`, `people_hypotheses.py`, `gate_futures.py` | modules | Studies ADR-044 to ADR-067; used only by the harness or by `interaction:=manoeuvre` |
 

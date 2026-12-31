@@ -109,6 +109,10 @@ numbering after the highest number used anywhere (ADR-115 on 2026-12-26), not af
 | [101](ADR-101-the-team-dashboard-talks-to-our-mission-node.md) | The Team Dashboard Talks to Our Mission Node | Adopted 2026-12-13 |
 | [102](ADR-102-a-goal-ends-at-arrival.md) | A Goal Ends at Arrival | Adopted 2026-12-14 |
 | [105](ADR-105-workers-of-varied-patience.md) | Workers of Varied Patience, a Declared Yardstick Variant | Accepted 2026-12-14 |
+| [117](ADR-117-quickest-manoeuvre-with-enough-room.md) | The Quickest Manoeuvre with Enough Room | Adopted 2026-12-30 |
+| [118](ADR-118-hand-over-band-with-waits-for-people-outside-recovery.md) | Hand-Over Band, with Waits for People Outside Recovery | Accepted 2026-12-30 |
+| [120](ADR-120-pending-after-you.md) | Pending After-You: No Release Into a Person Who Is Stopping for the Robot | Accepted 2026-12-31 (amendment 1) |
+| [121](ADR-121-best-available-manoeuvre-beside-a-person.md) | The Best-Available Manoeuvre Beside a Person (pivot_best v3.1) | Accepted 2026-12-29 |
 
 ## One-minute summary
 

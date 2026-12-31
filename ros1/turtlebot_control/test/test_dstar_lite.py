@@ -1125,6 +1125,17 @@ def fake_rospy_context(params=None, mod_name="dstar_planner_smoke", script_name=
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", script_name)
     )
 
+    # A node sets the module switches of the shared motion modules from its parameters (path_follower: PIVOT_BEST,
+    # PIVOT_PEOPLE, the turn rate, the release dwell, the pending after-you): saved here and restored on exit, so a node test cannot change
+    # later tests.
+    saved = {}
+    for name, keys in (("motion_control", ("PIVOT_BEST", "PIVOT_PEOPLE", "TURN_RATE", "MAX_ANG", "ACCEL_ANG",
+                                         "BEST_ENOUGH", "BEST_ENOUGH_M", "HANDOVER_BAND", "RELEASE_DWELL_S")),
+                       ("path_tracker", ("MAX_ANG",)), ("recovery", ("PEOPLE_WAIT",)),
+                       ("start_brake", ("AY_PENDING", "AY_PENDING_YIELD"))):
+        m = sys.modules.get(name)         # only a module already loaded: one first loaded inside is dropped on exit
+        if m is not None:
+            saved[m] = {k: getattr(m, k) for k in keys if hasattr(m, k)}
     with unittest.mock.patch.dict(sys.modules, modules_dict):
         sys.modules.pop("planner_node", None)   # the shared node module must bind this fake rospy (ADR-027)
         spec = importlib.util.spec_from_file_location(mod_name, planner_file)
@@ -1135,6 +1146,9 @@ def fake_rospy_context(params=None, mod_name="dstar_planner_smoke", script_name=
         finally:
             for hook in fake_rospy.shutdown_hooks:  # stops the PlanScheduler thread of the node
                 hook()
+            for m, values in saved.items():
+                for k, v in values.items():
+                    setattr(m, k, v)
 
 
 class NodeSmokeTest(unittest.TestCase):

@@ -38,6 +38,7 @@ import escape_moves as em
 import warning_beacon as wb
 import pre_turn as pt  # turning while waiting (development, not adopted)
 import dropped_cost as dc  # dropped-cell soft cost (development candidate, off by default)
+import turn_guard as tg  # footprint-aware turn on the spot (development, off by default)
 import dither_guard as dg  # dither guard (development candidate, off by default)
 from test_closed_loop import WafflePi, PHYSICS_DT
 FAST_PASS_MPS = 0.20   # output only (worker_gap_fast): the robot's real speed counted as driving fast past a person
@@ -76,6 +77,9 @@ class Site:
         new.grid = Grid(new.data, self.w, self.h, self.res, self.ox, self.oy)
         new.maps = InflatedMaps(new.grid)
         new._rings = None
+        # turn guard v4: the polygons themselves and the site without them, for the lidar's BOX_POLY_RAY
+        new.box_polys = list(getattr(self, "box_polys", ())) + [[tuple(p) for p in poly] for poly in polys]
+        new.base = getattr(self, "base", self)
         return new
 
     def free(self, x, y, r=0.0):
@@ -129,6 +133,8 @@ POSE_DELAY_S = 0.05
 ACTUATION = (0.05, 0.20, 0.15)   # ADR-092: Unity's measured response: command delay, speed lag, turning lag (s)
 HOLD_BRAKE = False   # ADR-093 (proposed): Unity's holding brake in the robot model; off until judged
 TURN_SLIP = 0.88     # ADR-096 (proposed): the robot model's turning slip (ADR-010); 0.88 until judged
+MEASURE_MAP = False  # turn guard development (2026-12-27): ADR-112's body clearance to the static map's cells (racks,
+#                      walls) as well as to the boxes; measurement only, the rows get map_gap_body and map_under_s
 
 
 def ahead_point(ahead, s):
@@ -218,6 +224,42 @@ def body_gap(x, y, yaw, poly, grow=BODY_GROW_M):
     return poly_poly_dist(body_outline(x, y, yaw, grow), poly)
 
 
+def map_cells_near(site, x, y, lim):
+    """The static map's occupied cells, as squares (x0, y0, x1, y1), whose centre lies within lim of (x, y)."""
+    res = site.res
+    i0, i1 = int((x - lim - site.ox) / res), int((x + lim - site.ox) / res)
+    j0, j1 = int((y - lim - site.oy) / res), int((y + lim - site.oy) / res)
+    out = []
+    for j in range(max(0, j0), min(site.h, j1 + 1)):
+        row = j * site.w
+        for i in range(max(0, i0), min(site.w, i1 + 1)):
+            if site.data[row + i]:
+                ax, ay = site.ox + i * res, site.oy + j * res
+                if math.hypot(ax + res / 2.0 - x, ay + res / 2.0 - y) <= lim:
+                    out.append((ax, ay, ax + res, ay + res))
+    return out
+
+
+def body_gap_cells(x, y, yaw, cells, grow=BODY_GROW_M):
+    """ADR-112's footprint clearance at (x, y, yaw) to axis-aligned squares (map cells). Two convex polygons apart are
+    closest at a vertex of one of them, so the corners both ways suffice (a crossing with no corner inside reads > 0,
+    possible only far inside contact)."""
+    x0, x1, y0, y1 = BODY_RECT[0] - grow, BODY_RECT[1] + grow, BODY_RECT[2] - grow, BODY_RECT[3] + grow
+    c, s = math.cos(yaw), math.sin(yaw)
+    corners = [(x + c * a - s * b, y + s * a + c * b) for a, b in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+    best = math.inf
+    for ax0, ay0, ax1, ay1 in cells:
+        for px, py in corners:
+            dx, dy = max(ax0 - px, 0.0, px - ax1), max(ay0 - py, 0.0, py - ay1)
+            best = min(best, dx * dx + dy * dy)
+        for qx, qy in ((ax0, ay0), (ax1, ay0), (ax1, ay1), (ax0, ay1)):
+            ex, ey = qx - x, qy - y
+            rx, ry = c * ex + s * ey, -s * ex + c * ey
+            dx, dy = max(x0 - rx, 0.0, rx - x1), max(y0 - ry, 0.0, ry - y1)
+            best = min(best, dx * dx + dy * dy)
+    return math.sqrt(best)
+
+
 def box_poly(cx, cy, yaw, length, width):
     """ADR-107: the corners of a length x width box centred at (cx, cy), its length along yaw."""
     c, s, hl, hw = math.cos(yaw), math.sin(yaw), length / 2.0, width / 2.0
@@ -271,6 +313,13 @@ def raycast(lx, ly, a, workers, site=None):
             if t > 0 and (best is None or t < best):
                 best = t
     lim = best if best is not None else RMAX
+    if EXACT_RAY:
+        polys = getattr(site, "box_polys", None) if BOX_POLY_RAY else None
+        s = _grid_ray(lx, ly, ca, sa, lim, site.base if polys else site)
+        if polys:
+            b = _poly_ray(lx, ly, ca, sa, lim if s is None or math.isinf(s) else s, polys)
+            s = b if b is not None else s
+        return s if s is not None else (best if best is not None else float('inf'))
     rings, step = site.rings, RES * 0.9
     s = 0.03
     while s < lim:
@@ -282,6 +331,89 @@ def raycast(lx, ly, a, workers, site=None):
         n = rings[j * W + i] - 1           # this many cells around are free: skip the samples that lie inside them
         s += step * max(1, int((n * RES - 1e-9) / step)) if n > 1 else step
     return best if best is not None else float('inf')
+
+
+# Turn guard v4 (2026-12-27): the legacy ray above marches in 0.045 m samples and returns the first sample inside an
+# occupied cell, so its range lands 0 to 0.045 m beyond the cell face (it reads long). True: exact grid traversal
+# (Amanatides & Woo 1987, "A Fast Voxel Traversal Algorithm for Ray Tracing"): the distance at which the ray enters the
+# first occupied cell. False (the default): the legacy ray, so every recorded result reproduces.
+EXACT_RAY = False
+
+
+# Turn guard v4: with EXACT_RAY, True: the lidar sees each static box as its polygon (the shape the clearance bar
+# scores, box_gap_body) instead of its cells (centre inside the polygon), which fall short of the polygon by up to
+# 0.046 m (docs/benchmark-data/20261227_turn_guard_v4, geometry audit); the cells stay for everything else.
+BOX_POLY_RAY = False
+
+
+def _poly_ray(lx, ly, ca, sa, lim, polys):
+    """The ray's first entry into any polygon from the 0.03 m minimum range, before `lim` (0.03 when that point is
+    inside one), or None."""
+    s0, best = 0.03, None
+    px, py = lx + s0 * ca, ly + s0 * sa
+    for poly in polys:
+        if in_poly(px, py, poly):
+            return s0
+        n = len(poly)
+        for k in range(n):
+            (ax, ay), (bx, by) = poly[k], poly[(k + 1) % n]
+            ex, ey = bx - ax, by - ay
+            den = ca * ey - sa * ex
+            if abs(den) < 1e-15:
+                continue
+            qx, qy = ax - lx, ay - ly
+            t = (qx * ey - qy * ex) / den            # along the ray
+            u = (qx * sa - qy * ca) / den            # along the edge, 0..1
+            if s0 <= t < (lim if best is None else best) and -1e-12 <= u <= 1.0 + 1e-12:
+                best = t
+    return best
+
+
+def _grid_ray(lx, ly, ca, sa, lim, site):
+    """Exact traversal from the 0.03 m minimum range: the entry distance into the first occupied cell before `lim`,
+    inf when the ray leaves the map first (as the legacy ray), None when nothing is hit before `lim`. Free stretches
+    are skipped with `rings` (cells closer than the ring count are free and on the map); a ray that passes exactly
+    through a cell corner counts as entering both side cells (a touch is a hit)."""
+    DATA, W, H, RES, OX, OY, rings = site.data, site.w, site.h, site.res, site.ox, site.oy, site.rings
+    s = 0.03
+    if s >= lim:
+        return None
+    while True:
+        i, j = math.floor((lx + s * ca - OX) / RES), math.floor((ly + s * sa - OY) / RES)
+        if not (0 <= i < W and 0 <= j < H):
+            return float('inf')
+        if DATA[j * W + i]:
+            return s
+        r = rings[j * W + i]
+        if r >= 3:                         # every cell within r - 1 steps is free: jump without testing them
+            s += (r - 1) * RES * (1.0 - 1e-9)
+            if s >= lim:
+                return None
+            continue
+        di = 1 if ca > 0 else -1
+        dj = 1 if sa > 0 else -1
+        tx = ((i + (ca > 0)) * RES + OX - lx) / ca if ca else math.inf
+        ty = ((j + (sa > 0)) * RES + OY - ly) / sa if sa else math.inf
+        while True:                        # cell by cell until a free stretch opens up again
+            if tx < ty:
+                s, i, tx = tx, i + di, tx + RES / abs(ca)
+            elif ty < tx:
+                s, j, ty = ty, j + dj, ty + RES / abs(sa)
+            else:                          # through a corner: both side cells are touched
+                s = tx
+                for (a, b) in ((i + di, j), (i, j + dj)):
+                    if 0 <= a < W and 0 <= b < H and DATA[b * W + a] and s < lim:
+                        return s
+                i, j, tx, ty = i + di, j + dj, tx + RES / abs(ca), ty + RES / abs(sa)
+            if s >= lim:
+                return None
+            if not (0 <= i < W and 0 <= j < H):
+                return float('inf')
+            if DATA[j * W + i]:
+                return s
+            if rings[j * W + i] >= 4:
+                s += 1e-9                  # back to the skip from inside this free cell
+                break
 
 
 ORACLE_MATCH_M = 0.5                   # a standing track belongs to the worker whose true centre is this close
@@ -508,6 +640,7 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
             GRID, maps = truth.grid, truth.maps
     box_gap, box_contacts, box_in, box_speed = math.inf, 0, False, []
     box_gap_body = math.inf            # ADR-112: model-based footprint clearance (measurement only)
+    mapm = dict(gap=math.inf, t=None, pose=None, under_s=0.0, cells=[]) if MEASURE_MAP else None   # racks and walls
     box_seen, box_known_t, box_replan_t = None, None, None
     live_boxes = list(boxes or [])     # ADR-109 S-18: the boxes still in the world
     box_removed_t, box_cleared_t, box_freed_way, removed_cells = None, None, False, None
@@ -560,6 +693,7 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
                 if (gate_predictor and interaction == 'manoeuvre' and people_net is None) else None)
     world.static_grid = GRID   # as planner_node.on_map
     tracker, smoother, recovery = mc.RegulatedPurePursuit(final_tol=0.2), mc.VelocitySmoother(), rec.Recovery()
+    turn = tg.TurnGuard() if tg.ENABLED else None   # footprint-aware turn on the spot (development, off by default)
     speed = mc.SpeedLayer(interaction, weights, hold_pivot="pivot" in commit, execute="execute" in commit)
     pre = pt.PreTurn() if pre_turn else None   # turning while waiting (development, not adopted)
     pre_tr = []                        # pre-turn (development, not adopted): (t, heading in degrees or None) when the pre-turn heading changes
@@ -574,6 +708,7 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
     t, departed_t = 0.0, None
     path, last_switch, next_scan, next_ctrl, next_plan = None, -1e9, 0.0, 0.0, 0.0
     ranges, contacts, min_gap, holds, recs = None, 0, math.inf, 0, 0
+    scan_pose, true_ranges = None, None
     in_contact, blocked_since = False, None
     driven, switches, pending, new_person = 0.0, 0, None, False
     force_blocked, last_req = False, -1e9   # the follower's /nav/replan requests (ADR-032/034), as path_follower   # pending: (time it is ready, path) of a plan still being computed
@@ -589,6 +724,7 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
     gap_t = None                       # when the smallest gap to a worker happened
     step_excess, last_spots = -math.inf, {}   # ADR-065 amendment 1: largest worker step beyond (speed + side speed) * dt
     worker_gaps = {}                   # ADR-065 amendment 1: the smallest gap to each worker (close passes by class)
+    body_w = {'gap': math.inf, 't': None}   # measurement only: ADR-112 body outline to a worker's disc (Unity report's yardstick)
     worker_approach = {}               # the robot's speed towards each worker at that smallest gap (who closed it)
     worker_fast = {}                   # smallest gap to each worker while the robot drove >= FAST_PASS_MPS, and
     #                                    that worker's speed then (output only: fast close passes)
@@ -610,6 +746,9 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
             d['why'] = why
         if warn is not None:
             d['warning'] = warn.summary()
+        d['body_gap'], d['body_gap_t'] = body_w['gap'], body_w['t']   # measurement only (ADR-112 outline to worker disc)
+        d['pivot'] = dict(getattr(speed, 'pivot_stats', {}))   # PIVOT_PEOPLE diagnostics (all zero when off)
+        d['best'] = dict(getattr(speed, 'best_stats', {}))     # PIVOT_BEST diagnostics (all zero when off)
         d['contact_workers'] = sorted({k for _tc, k in contact_log})   # ADR-060: which workers were touched
         d['contact_speed'] = [v for v, _c in contact_speed]      # the robot's real speed at each contact (m/s)
         d['contact_events'] = [k for _tc, k in contact_log]      # ADR-098: the touched worker of each contact, in order
@@ -646,6 +785,11 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
         d['reach_first_capped_t'] = next((t_ for t_, c, _s in reach_tr if c < 0.26 - 1e-6), None)
         d['hard_stops'] = hard_n                 # onsets of the speed layer's hard flag (measurement only)
         d['dither'] = dict(guard.record(), stuck_s=round(stuck['s'], 2))   # dither guard (output only in every arm)
+        if turn is not None:
+            d['turn'] = turn.record()      # turn guard (development): only when it is on
+        if mapm is not None:               # MEASURE_MAP: ADR-112's body clearance to the static map (racks, walls)
+            d.update(map_gap_body=round(mapm['gap'], 3), map_gap_t=mapm['t'], map_gap_pose=mapm['pose'],
+                     map_under_s=round(mapm['under_s'], 2))
         # output only: per worker, its first scan, the lidar-to-centre distance then, and whether it was in plain view
         # (in range with a free line, the first-sight test) in that very scan: ADR-024's rule, measured in this run
         d['walker_spawn'] = [[k, round(v[0], 2), round(v[1], 3), bool(v[2])] for k, v in sorted(first_exists.items())]
@@ -772,8 +916,20 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
                                       if dist > 1e-9 else 0.0)
             if g < min_gap:
                 min_gap, gap_t = g, t
+            cq, sq = math.cos(robot.yaw), math.sin(robot.yaw)
+            qx, qy = p[0] - robot.x, p[1] - robot.y
+            bg = mc.body_gap_point(cq * qx + sq * qy, -sq * qx + cq * qy) - radii[k]
+            if bg < body_w['gap']:
+                body_w['gap'], body_w['t'] = bg, round(t, 2)
         if box_removed_t is not None and not box_freed_way:   # ADR-109 S-18: over the freed space
             box_freed_way = any(in_poly(robot.x, robot.y, p) for p in boxes)
+        if mapm is not None and mapm['cells']:   # MEASURE_MAP (measurement only): the static map's cells nearby
+            g = body_gap_cells(robot.x, robot.y, robot.yaw, mapm['cells'])
+            if g < mapm['gap']:
+                mapm['gap'], mapm['t'] = g, round(t, 2)
+                mapm['pose'] = [round(robot.x, 3), round(robot.y, 3), round(robot.yaw, 3)]
+            if g < 0.15:
+                mapm['under_s'] += PHYSICS_DT
         if live_boxes:                     # ADR-107: clearance to the boxes, and contacts with them
             bg = min(poly_dist(robot.x, robot.y, p) for p in live_boxes) - 0.257
             box_gap = min(box_gap, bg)
@@ -806,7 +962,9 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
             seen_as = workers if noise_rng is None else [(x + noise_rng.gauss(0.0, tracker_noise),
                                                           y + noise_rng.gauss(0.0, tracker_noise), r) for x, y, r in workers]
             ranges = [raycast(lx, ly, robot.yaw + k * INC, seen_as, truth) for k in range(N_BEAMS)]
-            true_ranges = ranges if (scan_probe is not None or pre_update is not None) else None   # ADR-113: noise-free
+            scan_pose = (robot.x, robot.y, robot.yaw)   # turn guard: where the scan was taken (its points' frame)
+            true_ranges = ranges if (scan_probe is not None or pre_update is not None or
+                                     (turn is not None and tg.SHADOW)) else None   # ADR-113: noise-free
             if lidar_rng is not None:      # ADR-109 sensor stress: dropouts, then noise on real returns
                 ranges = [RMAX if lidar_rng.random() < lidar_noise[1] else
                           (r if r >= RMAX else min(RMAX, max(0.0, r + lidar_rng.gauss(0.0, lidar_noise[0]))))
@@ -890,6 +1048,7 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
                                              lambda a, b: _free_line(a, b, 0.0, site=site), 0.26)
                 reach_tr.append((round(t, 2), round(reach_cap, 3), list(reach_lim.last_sources)))
             if brake_lim is not None:      # ADR-068: a person who stood starts towards the path
+                brake_lim.yielding = bool(speed.yielding)   # read only by start_brake.AY_PENDING (off)
                 brake_hold = brake_lim.update(t, (robot.x, robot.y), tracker.ahead,
                                               [tr.as_dict() for tr in world.tracks if tr.confirmed])
             seen = [tr.as_dict() for tr in world.tracks if tr.confirmed]
@@ -999,6 +1158,10 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
             if chooser is not None and hasattr(chooser, 'watch'):   # learning tools score the run as it goes (ADR-049)
                 chooser.watch(t, robot, workers, contacts)
             poses_tr.append((t, robot.x, robot.y, robot.yaw))
+            if mapm is not None:           # MEASURE_MAP: the cells the footprint can reach before the next control step
+                mapm['cells'] = map_cells_near(site, robot.x, robot.y, BODY_REACH_M + 0.15 + 0.06)
+            if turn is not None:           # turn guard: the drive model takes the command published at the last step
+                turn.observe(robot.given)
             cmds_tr.append((t, robot.given[0], robot.given[1]))   # as published (ADR-092: it acts later)
             workers_tr.append((t, list(spots)))
             pose_hist.append((t, robot.x, robot.y, robot.yaw))
@@ -1021,10 +1184,15 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
             warn_gap = (mc.warning_gap(pts, (px, py, pyaw), mc.path_left(tracker.ahead), tracks,
                                    lambda qx, qy: pc.point_is_static(GRID, (px, py, pyaw), qx, qy))
                     if mc.WARN_BEYOND else None)     # ADR-091, as path_follower.limit
+            speed.keep_yield = brake_lim is not None and brake_lim.pending_yield   # ADR-120 amendment 1 (off: False)
             v, w, hold, hard = speed.limit((px, py, pyaw), cmd.linear, cmd.angular, tracks, gap, max_lin, tracker.ahead,
                                            rec.rear_is_free(pts), planned=getattr(lane, 'exec_profile', None),
                                            extra_cap=0.0 if brake_hold else reach_cap, warn_gap=warn_gap,
-                                           state=smoother.state() if mc.PREDICT_RESPONSE else None)   # ADR-094
+                                           state=smoother.state() if mc.PREDICT_RESPONSE else None,   # ADR-094
+                                           aim=getattr(tracker, 'aim', None),   # PIVOT_PEOPLE (development, off: ignored)
+                                           points=pts if mc.PIVOT_BEST else (),   # PIVOT_BEST (development)
+                                           now=t,   # BEST_MOVE_ALLOW: the move's limits on sim time
+                                           v_now=smoother.v)   # RELEASE_DWELL (development, off: ignored)
             if f5['wall'] is not None:   # ADR-109 F5: the current path crosses a known cell; drive up to the stop point
                 ahead = pc.path_ahead_of(path, (px, py)) if path else []
                 left = pc.path_crossing_arc(ahead, [f5['wall']], 0.05, skip_m=0.0)
@@ -1061,6 +1229,19 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
             if esc is not None:   # ADR-058: an escape move, through the safety layer (fields, people limit, rear check)
                 v, w = em.safety_pass(esc[0], esc[1], (px, py, pyaw), pts, tracks)
                 hold, hard = 0, False
+            if turn is not None and not hold:   # turn guard (development): the footprint's sweep of a turn on the spot
+                shadow = (mc.scan_points(true_ranges, 0.0, INC, 0.12, RMAX)
+                          if (tg.SHADOW and true_ranges is not None and lidar_rng is not None) else None)
+                spd_in = (dict(tracks=tracks, warn=bool(mc.WARN_BEYOND),
+                               static_at=lambda pose: (lambda qx, qy: pc.point_is_static(GRID, pose, qx, qy)),
+                               people=(any(tr.get('moving') or tr.get('person') for tr in tracks)
+                                       or bool(getattr(speed, 'yielding', False))
+                                       or (0.0 if brake_hold else reach_cap) < math.inf))
+                          if tg.SPEED_MODEL else None)   # v4: what the speed layer will do to the arc
+                v, w, t_hold = turn.filter((px, py, pyaw), v, w, tracker, pts, scan_pose=scan_pose, max_lin=max_lin,
+                                           shadow=shadow, speed=spd_in)
+                if t_hold:
+                    hold, hard = t_hold, False
             if keep is not None:
                 state_tr.append((t, cmd.linear, v, hold, hard, speed.gap, speed.yielding, lane.active, lane.bay is not None,
                                  bool(getattr(speed, 'executing', False)), getattr(speed, 'terms', None)))   # ADR-066
@@ -1069,7 +1250,7 @@ def run(scenario, seed, maps, kind='astar', limit_s=90.0, workers=None, site=Non
             hard_prev = bool(hard)
             if hard and cmd.is_last and 0 <= cmd.remaining_dist <= 0.32:
                 return res(True)                       # the standoff at the goal rack
-            act = recovery.update(bool(hold), t, rec.rear_is_free(pts), may_back_up=hard)
+            act = recovery.update(bool(hold), t, rec.rear_is_free(pts), may_back_up=hard, person=hold == mc.YIELD_HOLD)
             if act == rec.ABORT:
                 return res(False, 'recovery')
             if act == rec.CLEAR:

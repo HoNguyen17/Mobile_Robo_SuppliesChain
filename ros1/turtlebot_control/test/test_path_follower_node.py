@@ -172,3 +172,145 @@ class StartBrakeNodeTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PivotBestDefaultTest(unittest.TestCase):
+    """v3.1 adopted 2026-12-29: the launched follower has PIVOT_BEST on unless ~pivot_best is false. The switch is read
+    through the node's own motion_control (importing it here would keep it, and the modules it loads, for later
+    tests); a motion_control loaded before the node gets its module default back afterwards."""
+
+    def follower_switch(self, params):
+        with fake_rospy_context(params, "pf_node", "path_follower.py") as (mod, _fake):
+            mod.PathFollower()
+            return mod.mc.PIVOT_BEST
+
+    def test_on_by_default(self):
+        self.assertTrue(self.follower_switch({}))
+
+    def test_false_turns_it_off(self):
+        self.assertFalse(self.follower_switch({"~pivot_best": False}))
+
+    def test_module_default_restored(self):
+        import sys
+        before = sys.modules.get("motion_control")
+        self.follower_switch({})
+        if before is not None:
+            self.assertFalse(before.PIVOT_BEST)
+
+
+class HandoverBandParamTest(unittest.TestCase):
+    """ADR-118 adopted 2026-12-30: ~handover_band turns on both of its switches together (ADR-098's band, waits for
+    people outside recovery); on by default for the launched follower, false gives ADR-117 as before. The module
+    defaults stay off."""
+
+    def follower_switch(self, params):
+        with fake_rospy_context(params, "pf_node", "path_follower.py") as (mod, _fake):
+            mod.PathFollower()
+            return mod.mc.HANDOVER_BAND, mod.rec.PEOPLE_WAIT
+
+    def test_on_by_default(self):
+        self.assertEqual(self.follower_switch({}), (True, True))
+
+    def test_false_turns_off_both(self):
+        self.assertEqual(self.follower_switch({"~handover_band": False}), (False, False))
+
+    def test_module_default_restored(self):
+        import sys
+        self.follower_switch({"~handover_band": True})
+        for name, key in (("motion_control", "HANDOVER_BAND"), ("recovery", "PEOPLE_WAIT")):
+            m = sys.modules.get(name)
+            if m is not None:
+                self.assertFalse(getattr(m, key))
+
+
+class BestEnoughParamTest(unittest.TestCase):
+    """ADR-117 adopted 2026-12-30: the launched follower takes the quickest manoeuvre keeping ~best_enough (default
+    0.15 m); an empty ~best_enough gives v3.1 (the most room). The module default stays off."""
+
+    def follower_switch(self, params):
+        with fake_rospy_context(params, "pf_node", "path_follower.py") as (mod, _fake):
+            mod.PathFollower()
+            return mod.mc.BEST_ENOUGH, mod.mc.BEST_ENOUGH_M
+
+    def test_on_by_default(self):
+        on, m = self.follower_switch({})
+        self.assertTrue(on)
+        self.assertAlmostEqual(m, 0.15)
+
+    def test_empty_turns_it_off(self):
+        self.assertFalse(self.follower_switch({"~best_enough": ""})[0])
+
+    def test_metres_turn_it_on(self):
+        on, m = self.follower_switch({"~best_enough": 0.15})
+        self.assertTrue(on)
+        self.assertAlmostEqual(m, 0.15)
+
+    def test_module_default_restored(self):
+        import sys
+        before = sys.modules.get("motion_control")
+        self.follower_switch({"~best_enough": 0.15})
+        if before is not None:
+            self.assertFalse(before.BEST_ENOUGH)
+            self.assertAlmostEqual(before.BEST_ENOUGH_M, 0.25)
+
+
+class ReleaseDwellParamTest(unittest.TestCase):
+    """ADR-119 (not adopted): ~release_dwell sets motion_control.RELEASE_DWELL_S; empty (the launch default) leaves it off.
+    The module default stays off."""
+
+    def follower_switch(self, params):
+        with fake_rospy_context(params, "pf_node", "path_follower.py") as (mod, _fake):
+            mod.PathFollower()
+            return mod.mc.RELEASE_DWELL_S
+
+    def test_off_by_default(self):
+        self.assertIsNone(self.follower_switch({}))
+
+    def test_empty_is_off(self):
+        self.assertIsNone(self.follower_switch({"~release_dwell": ""}))
+
+    def test_seconds_turn_it_on(self):
+        self.assertAlmostEqual(self.follower_switch({"~release_dwell": 1.0}), 1.0)
+        self.assertAlmostEqual(self.follower_switch({"~release_dwell": "1.0"}), 1.0)
+
+    def test_module_default_restored(self):
+        import sys
+        self.follower_switch({"~release_dwell": 1.0})
+        m = sys.modules.get("motion_control")
+        if m is not None:
+            self.assertIsNone(m.RELEASE_DWELL_S)
+
+
+class PendingAfterYouParamTest(unittest.TestCase):
+    """ADR-120 amendment 1 adopted 2026-12-31: ~pending_after_you (default true) sets start_brake.AY_PENDING and
+    AY_PENDING_YIELD together; false leaves both off. The module defaults stay off."""
+
+    def follower_switch(self, params):
+        with fake_rospy_context(params, "pf_node", "path_follower.py") as (mod, _fake):
+            mod.PathFollower()
+            return mod.sbk.AY_PENDING, mod.sbk.AY_PENDING_YIELD
+
+    def test_on_by_default(self):
+        self.assertEqual(self.follower_switch({}), (True, True))
+
+    def test_false_turns_both_off(self):
+        self.assertEqual(self.follower_switch({"~pending_after_you": False}), (False, False))
+
+    def test_module_default_restored(self):
+        import sys
+        self.follower_switch({"~pending_after_you": True})
+        m = sys.modules.get("start_brake")
+        if m is not None:
+            self.assertEqual((m.AY_PENDING, m.AY_PENDING_YIELD), (False, False))
+
+    def test_launch_files_turn_it_on_and_pass_it_on(self):
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        files = [os.path.join(here, "..", "launch", f) for f in ("navigation.launch", "navigation_dstar.launch")]
+        files += [os.path.join(here, "..", "..", "warehouse_bringup", "launch", f)
+                  for f in ("bringup.launch", "bringup_dstar.launch")]
+        for f in files:
+            with open(f, encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertIn('<arg name="pending_after_you" default="true"', text, f)
+            self.assertIn('value="$(arg pending_after_you)"', text, f)

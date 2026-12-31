@@ -14,6 +14,11 @@ WAIT_S = 5.0            # a passing worker clears the way well within this
 BACKUP_S = 2.0          # 2 s at BACKUP_V: 0.2 m
 BACKUP_V = -0.10        # m/s
 MAX_CYCLES = 3
+# Development (off): a hold for a person (motion_control.YIELD_HOLD: the yield, the start brake, after-you) does not run
+# the recovery timer. Clearing the obstacle memory cannot move a person (the memory never holds a walking or unconfirmed
+# track), so the only effect of counting those holds is the abort after MAX_CYCLES; ADR-098's hand-over band was lost
+# to exactly that (GEN 31504001). A static hold that follows a person hold waits a full WAIT_S from its own start.
+PEOPLE_WAIT = False
 
 NONE, HOLD, CLEAR, BACKUP, REPLAN, ABORT = "none", "hold", "clear", "backup", "replan", "abort"
 
@@ -28,11 +33,12 @@ class Recovery:
         self.phase = NONE
         self.since = 0.0
 
-    def update(self, blocked: bool, now: float, rear_free: bool, may_back_up: bool = True) -> str:
+    def update(self, blocked: bool, now: float, rear_free: bool, may_back_up: bool = True, person: bool = False) -> str:
         """The action for this control step: NONE (drive normally), HOLD (stand still), CLEAR or REPLAN (one-shot
         requests to the planner, the robot stands still), BACKUP (drive backwards at BACKUP_V), ABORT (give up).
         may_back_up: the hold is the protective field (something right ahead). Waiting for a person never backs up
-        (ADR-042); a backup ends as soon as the way ahead is free."""
+        (ADR-042); a backup ends as soon as the way ahead is free.
+        person: the hold is for a person (see PEOPLE_WAIT; ignored while that switch is off)."""
         if self.phase == BACKUP:
             if now - self.since < BACKUP_S and rear_free and blocked:
                 return BACKUP
@@ -40,6 +46,9 @@ class Recovery:
         if not blocked:
             self.phase = NONE
             return NONE
+        if PEOPLE_WAIT and person and self.phase in (NONE, HOLD):
+            self.phase, self.since = HOLD, now     # waiting for a person: the timer starts again when they are gone
+            return HOLD
         if self.phase == NONE:
             self.phase, self.since = HOLD, now
             return HOLD

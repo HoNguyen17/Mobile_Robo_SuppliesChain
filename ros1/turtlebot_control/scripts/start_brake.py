@@ -63,6 +63,24 @@ LEAVE_TOL_M = 0.01
 BRAKE_LEAVE_S = 1.0
 # diagnostics only (ADR-084's re-hold guard): a hold (start brake or after-you) for a person released within REHOLD_S
 REHOLD_S = 5.0
+# Pending after-you (ADR-120; adopted 2026-12-31 with amendment 1 through the launch argument pending_after_you; the
+# module default stays off): while the robot is already held for people (the speed layer's
+# yield, set by the caller in `yielding` before each update, the start brake or after-you), a person who would start
+# an after-you hold the moment they stand (walked towards the path ahead within AY_RECENT_S, within AY_LANE_M of it
+# and AY_NEAR_GAP_M of the robot) and is slowing down (speed at most AY_PENDING_SHARE of their fastest over
+# AY_RECENT_S, still at least STAND_MPS) keeps the robot held, for at most AY_PENDING_MAX_S per person. Without it the
+# prediction clears a slowing person, the robot sets off and after-you stops it again once they stand (creep,
+# docs/benchmark-data/20261231_yield_loop/). Only delays a release: it never holds a robot that is not held already.
+AY_PENDING = False
+AY_PENDING_SHARE = 0.7
+AY_PENDING_MAX_S = 3.0
+# ADR-120 amendment 1 (adopted 2026-12-31 with AY_PENDING; module default off): a pending after-you continues the
+# hold the robot is already in.
+# Held by the start brake or after-you at the previous update: that hold continues (as without the amendment). Held only
+# by the speed layer's yield: no brake hold; `pending_yield` is set instead and the caller passes it to the speed layer
+# (SpeedLayer.keep_yield), whose yield then goes on, so its escape moves still pass. False: every pending after-you is a
+# brake hold (the first version, judged 2026-12-31: it also stopped escape moves).
+AY_PENDING_YIELD = False
 
 
 def nearest_on_path(p: Point, robot: Point, ahead: Sequence[Point], length: float = AHEAD_M) -> Optional[Tuple[float, Point]]:
@@ -169,6 +187,10 @@ class StartBrake:
         self.reholds = 0        # holds for a person within REHOLD_S of a hold for them ending (diagnostics)
         self._ended = {}  # type: Dict[int, float]   # track id -> when a hold for it last ended
         self._now = 0.0
+        self._pend = {}  # type: Dict[int, float]   # pending after-you: track id -> when it first held the robot
+        self.pend_steps = 0     # scans a pending after-you held the robot (diagnostics)
+        self.pending_yield = False   # AY_PENDING_YIELD: the caller sets SpeedLayer.keep_yield from it
+        self.yielding = False   # the speed layer yields: set by the caller before update (AY_PENDING only)
 
     def _end(self, tid: int, why: str, t: float) -> None:
         del self.starters[tid]
@@ -198,6 +220,10 @@ class StartBrake:
         return end - hist[i + 1][0] >= STAND_S - 0.21   # 5 scans at 5 Hz
 
     def update(self, t: float, robot: Point, ahead: Sequence[Point], tracks: Sequence[Dict[str, float]]) -> bool:
+        # the robot is already held for people: by the speed layer's yield (set by the caller before each update, in
+        # `yielding`), the start brake or after-you; only AY_PENDING reads it
+        held = bool(self.yielding) or self._holding or self._ay_holding
+        self.pending_yield = False   # AY_PENDING_YIELD: set below when a pending after-you continues the yield
         live = set()
         for tr in tracks:
             if not tr.get("confirmed", True):
@@ -268,7 +294,7 @@ class StartBrake:
                 self._end(tid, "away", t)   # walking away from the path: released
         if self._holding and self._last_t is not None:
             self.held_s += t - self._last_t
-        ay = self._after_you(t, robot, ahead, tracks) if AFTER_YOU_S is not None else False
+        ay = self._after_you(t, robot, ahead, tracks, held) if AFTER_YOU_S is not None else False
         if self._ay_holding and self._last_t is not None:
             self.ay_held_s += t - self._last_t
         self._holding, self._ay_holding, self._last_t = hold, ay, t
@@ -284,7 +310,13 @@ class StartBrake:
         self._ay_walk.pop(tid, None)
         self.ay_reasons[why] = self.ay_reasons.get(why, 0) + 1
 
-    def _after_you(self, t: float, robot: Point, ahead: Sequence[Point], tracks: Sequence[Dict[str, float]]) -> bool:
+    def _slowing(self, tid: int, t: float, v: float) -> bool:
+        """Pending after-you: the track walks at most AY_PENDING_SHARE of its fastest speed over AY_RECENT_S."""
+        peak = max((s for ts, s in self.history.get(tid, []) if ts >= t - AY_RECENT_S - 1e-6), default=0.0)
+        return peak >= AY_WALK_MPS and v <= AY_PENDING_SHARE * peak
+
+    def _after_you(self, t: float, robot: Point, ahead: Sequence[Point], tracks: Sequence[Dict[str, float]],
+                   held: bool = False) -> bool:
         """ADR-079: True while a person who stopped for the robot is given the time to go first."""
         hold = False
         live = set()
@@ -318,7 +350,19 @@ class StartBrake:
                 self.ay_holds += 1
                 self._count_rehold(tid, t)
                 hold = True
+            elif (AY_PENDING and held and v >= STAND_MPS and t - self._ay_walk.get(tid, -math.inf) <= AY_RECENT_S
+                  and near is not None and near[0] <= AY_LANE_M
+                  and math.hypot(tr["x"] - robot[0], tr["y"] - robot[1]) - AY_CONTACT_M <= AY_NEAR_GAP_M
+                  and self._slowing(tid, t, v) and t - self._pend.setdefault(tid, t) <= AY_PENDING_MAX_S + 1e-6):
+                if AY_PENDING_YIELD and not (self._holding or self._ay_holding):
+                    self.pending_yield = True          # amendment 1: the speed layer's yield goes on instead
+                else:
+                    hold = True                        # pending after-you: about to stand for the robot
+                self.pend_steps += 1
         for tid in list(self._ay):
             if tid not in live:
                 self._ay_end(tid, "lost")
+        for tid in list(self._pend):
+            if tid not in live:
+                del self._pend[tid]
         return hold
